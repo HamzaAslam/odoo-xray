@@ -1,0 +1,15 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Node / tooling (only if you add a build later)
+node_modules/
+npm-debug.log*
+
+# Packaging artifacts
+*.zip
+*.crx
+*.pem
+*.bak

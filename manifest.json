@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Odoo X-Ray",
+  "version": "2.3.1",
+  "minimum_chrome_version": "116",
+  "description": "Inspect Odoo models live: relational fields, an ER-diagram relationship map, view inheritance order, ACLs & record rules, every trigger (automations, server actions, crons, SQL constraints), and a live RPC monitor that flags slow calls and N+1 bursts. Odoo 14-19.",
+  "author": "Hamza Aslam",
+  "homepage_url": "https://github.com/HamzaAslam/odoo-xray",
+  "permissions": [
+    "sidePanel",
+    "storage",
+    "scripting",
+    "activeTab"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Odoo X-Ray"
+  },
+  "side_panel": {
+    "default_path": "panel.html"
+  },
+  "options_page": "options.html",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
