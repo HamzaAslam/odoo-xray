@@ -3,6 +3,132 @@
 All notable changes to this project are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](https://semver.org/).
 
+## [2.4.4] — 2026-08-01
+
+### Changed
+- **The RPC monitor no longer logs X-Ray's own reads.** The panel proxies its
+  requests through the page, so the page interceptor used to capture them —
+  cluttering the monitor and, in edge cases, re-pointing the detected model at a
+  metadata model (e.g. showing `base.view_view_form`). Internal requests now carry
+  an `X-Odoo-Xray` header and are skipped by the interceptor (they're also no
+  longer cloned/parsed, so they cost the page nothing). Read-only guarantee
+  unchanged.
+
+### Performance
+- Views tab loads the module-origin map and group names in parallel instead of
+  sequentially.
+
+### Docs / repo
+- Normalised leftover "Inspector" naming to "X-Ray" in UI strings and docs
+  (internal event/guard identifiers left untouched). Added `.gitignore` and
+  `scripts/pack.sh` (Web Store-ready zip, `manifest.json` at the root). README
+  Views/Triggers rows updated for view-type awareness and contextual actions.
+
+## [2.4.3] — 2026-08-01
+
+### Fixed
+- **Views tab only ever resolved the _form_ view.** On a kanban/list/pivot/…
+  screen (e.g. the Inventory overview, a `stock.picking.type` kanban) it still
+  showed the form chain. The content script now reads the rendered view type from
+  the page DOM (`o_<type>_view` / `o_view_controller`, stable v14–19) and the tab
+  resolves and composes _that_ type's inheritance instead. Falls back to `form`
+  when the type can't be determined. Read-only; the new page message only reports
+  a view-type string.
+
+### Added
+- **Separator between the base/current view and the inherited views.** A labeled
+  `↳ inherited views` divider is inserted before the first extension row, so the
+  rendered view is clearly set apart from the layers applied on top. The count now
+  names the type ("N views compose this kanban view").
+
+## [2.4.2] — 2026-08-01
+
+### Changed
+- **Views tab — base, inherited and current views are now distinguishable at a
+  glance.** Each row carries a role glyph (`◆` base / `↳` inherited) with a
+  matching colored left stripe (blue = base/primary, green = inherited/extension),
+  and the rendered view is marked with a solid `★ current` badge next to its name
+  instead of a small "rendered" tag. Colour is never the only cue — glyph and
+  badge text carry the same information. Legend added to the stats bar.
+
+## [2.4.1] — 2026-08-01
+
+### Fixed
+- **Fields tab — copy and cross-reference icons were swapped.** The clipboard
+  control showed a page-forward glyph (`⎘`) and the "jump to Views" control
+  showed the two-squares glyph (`⧉`) that reads as copy, so the copy icon looked
+  like it redirected. Copy is now `⧉`, cross-reference is now `↗`. Behaviour
+  (handlers) was already correct — only the glyphs changed.
+- **Views tab — inherited views could be missing.** The descendant query filtered
+  extension views by `['model', '=', model]`, but `ir.ui.view.model` is not a
+  required field and inheriting views routinely leave it blank (or set a mixin
+  model), so real inherited views were dropped. Descent is now purely by
+  `inherit_id`, which already guarantees tree membership. External IDs and the
+  rendered-view marker were already shown per row.
+
+### Changed
+- **Triggers tab — "not all server actions" shown.** `ir.actions.server` was
+  matched on `model_id.model` only and everything but `usage = ir_actions_server`
+  was dropped. The query now also matches `binding_model_id.model`, so
+  contextual / cog-menu ("More") actions bound to this model appear (badged
+  `contextual`); only `ir_cron` and `base_automation` backers are hidden, since
+  they have their own sections. Read-only guarantee unchanged — no new RPC
+  methods, still `search_read` / `fields_get` only.
+
+## [2.4.0] — 2026-07-26
+
+Correctness, performance and store-readiness pass. No new tabs.
+
+### Fixed
+- **Odoo 19 — Access tab could report a permissions problem that did not exist.**
+  `ir.model.access` and `ir.rule` were the only reads in the extension that
+  bypassed the `fields_get` version guard: the group links were hardcoded
+  (`group_id`, `groups`). v19 renamed the `res.groups` m2m links across the `ir.*`
+  family to the `_ids` convention. Both reads now resolve the field name per
+  server, exactly like the Views tab already did, and normalise it internally.
+- **Every read failure was rendered as "not readable for this user".** An
+  `Invalid field` from a version rename looked identical to an access denial and
+  sent people hunting ACLs that were fine. Failures now surface their real reason.
+- **RPC monitor double-counted every call after a re-injection.** The MAIN-world
+  interceptor had no idempotence guard, so pressing "Enable" twice wrapped
+  `window.fetch` twice — three real calls appeared as six and tripped the N+1
+  detector (threshold ≥5). Guarded, like the content script already was.
+- **Reported durations included X-Ray's own JSON parse.** Timing is now captured
+  at headers-received, so the monitor shows server time.
+- **The detected model flipped on background traffic.** Bare `read`/`write`/
+  `create`/`onchange` are needed for v14–16 detection but also fire constantly for
+  `ir.*`, `bus.*`, `mail.*`, `res.users`. Those weak signals no longer re-point the
+  panel; view methods, `web_read` and `web_save` (strong signals) still do — and
+  still work if you genuinely navigate to a technical model.
+- Caches keyed to one server (field schema, module authors, group names, resolved
+  field names) are dropped when the panel switches Odoo instance.
+- CSV download no longer revokes its object URL synchronously.
+
+### Added
+- **Widget column in the Fields tab.** Which JS widget renders each field, read
+  from the *combined* form arch — i.e. what the client actually renders after
+  every module has patched it, not what some base view declared. Exported to CSV
+  along with an `on_form` flag.
+- **`call_button` is intercepted.** Button-triggered server calls were completely
+  invisible in the RPC monitor; they now appear with a `BTN` badge.
+- **Read-only is enforced, not just documented.** The panel's RPC proxy previously
+  forwarded any `/web/*` POST. It now has a path allowlist and a read-method
+  allowlist; adding a write method is the only way to make X-Ray capable of
+  writing, which makes that a visible diff in review.
+
+### Changed
+- Pause now stops work **on the page**, not just in the panel.
+- Response bodies over 256 KB are timed and counted but not parsed. Cloning and
+  parsing a multi-MB POS `load_data` on the page you are profiling distorts the
+  thing being measured.
+- Module origin badges say `unknown` instead of guessing `custom` when
+  `ir.module.module` is unreadable — the static fallback list cannot cover
+  Enterprise, so it was mislabelling Enterprise modules as custom.
+- "YOUR ACCESS" is labelled *model ACL*. `has_access` is called on an empty
+  recordset, so record rules are not folded into those chips; the `ir.rule` list
+  below is the other half of the answer.
+- `manifest.description` was 263 characters. The Chrome Web Store limit is 132.
+
 ## [2.3.1] — 2026-07-18
 
 ### Changed

@@ -23,18 +23,20 @@ Odoo X-Ray is a Chrome side panel for Odoo developers. Open any Odoo record, cli
 shows you the technical details behind that screen — details Odoo already has, but normally makes you
 dig for through Developer Mode, the Technical menus, and the browser's network tab.
 
-It reads only. It never changes your data.
+It reads only. It never changes your data — since 2.4.0 that is enforced by a
+read-method allowlist in the code, not just promised in this file. See
+[SECURITY.md](SECURITY.md).
 
 ## What it shows
 
 | Tab | What it shows |
 |---|---|
-| **Fields** | Every relationship on the model (many2one / one2many / many2many): the related model, its database table, the inverse field, the join table for many2many, and whether the field came from Odoo core, an OCA module, or custom code. |
+| **Fields** | Every relationship on the model (many2one / one2many / many2many): the related model, its database table, the inverse field, the join table for many2many, the **widget** rendering it on the form, and whether the field came from Odoo core, an OCA module, or custom code. |
 | **Map** | The model's relationships drawn as an ER diagram. Click any related table to open that model in the panel. |
-| **Views** | Every `ir.ui.view` that composes the current form, in the order Odoo applies them, with the owning module, external ID, primary vs extension, group restrictions, and the exact XML each one changes. Filter by a field name to see only the views that touch it. |
+| **Views** | Every `ir.ui.view` that composes the view you're on — form, list, kanban, pivot, whichever is rendered — in the order Odoo applies them, with the owning module, external ID, base vs inherited (the rendered one marked **current**), group restrictions, and the exact XML each one changes. Filter by a field name to see only the views that touch it. |
 | **Access** | The access rules (`ir.model.access`) and record rules (`ir.rule`) for the model, marked by whether they apply to you, plus your effective create/read/write/delete rights. Works for non-admin users. |
-| **Triggers** | The automated actions, server actions, crons, and SQL constraints that run on the model — each with its external ID. |
-| **RPC** | A live log of the server calls the page makes as you use it: which method, on which model, how long it took, how many records came back. It flags when the same call repeats many times (the N+1 pattern that slows a screen down). |
+| **Triggers** | The automated actions, server actions (including contextual "cog-menu" actions bound to the model), crons, and SQL constraints that run on the model — each with its external ID. |
+| **RPC** | A live log of the server calls the page makes as you use it: which method, on which model, how long it took, how many records came back. Button-triggered calls (`call_button`) are marked. It flags when the same call repeats many times (the N+1 pattern that slows a screen down). |
 
 ## When it's useful
 
@@ -70,6 +72,11 @@ and falls back to the old one:
 | `get_views` (v17+) replaced `fields_view_get` (v14–16) | tries the new one, falls back |
 | `has_access` (v18+) replaced `check_access_rights` (older) | tries the new one, falls back |
 | `groups_id` became `group_ids` on some models in v19 | detects which name exists and uses it |
+| `ir.rule` / `ir.model.access` group links | resolved per server before reading |
+
+Where a name is version-specific, X-Ray asks `fields_get` which name **this** server has
+rather than branching on a version number. Version strings lie: a database mid-upgrade, a
+backported module or a fork all report a version whose schema they do not actually have.
 
 If your user doesn't have Technical access, the tabs still work as far as your permissions allow —
 you get a note instead of a broken panel.
@@ -85,11 +92,14 @@ Details, including the security model, are in [SECURITY.md](SECURITY.md).
 
 ## Privacy & security
 
-- Read-only. It reads metadata; it never writes to your database.
+- Read-only, enforced. The proxy carrying the panel's requests rejects any ORM method
+  that is not a read. It reads metadata; it never writes to your database.
 - No analytics, no telemetry, no servers of its own, no ads. Nothing leaves your browser.
 - No `cookies` permission. Your session cookie is attached by the browser, as with any page; the
   extension can't read it.
 - The only things it stores are the current model, view, and your zoom level.
+- Granting a host grants every port on it — Chrome match patterns cannot carry a port.
+  See [SECURITY.md](SECURITY.md).
 
 Full threat model: [SECURITY.md](SECURITY.md) · Privacy policy: [PRIVACY.md](PRIVACY.md)
 

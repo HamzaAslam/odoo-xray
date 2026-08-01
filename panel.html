@@ -55,7 +55,7 @@
         <button id="btn-options" class="btn hidden">Manage sites</button>
       </div>
       <p class="gate-fine">
-        Inspector installs with <b>no site access</b>. It asks for one Odoo host at a time,
+        X-Ray installs with <b>no site access</b>. It asks for one Odoo host at a time,
         reads only that host, and never writes.
       </p>
     </section>
@@ -89,6 +89,7 @@
               <th class="col-field">Field</th>
               <th class="col-type">Type</th>
               <th class="col-comodel">Linked Model</th>
+              <th class="col-widget" title="JS widget rendering this field on the combined form view">Widget</th>
               <th class="col-extra">Extra</th>
               <th class="col-origin">Origin</th>
             </tr>
@@ -127,21 +128,21 @@
 
       <div id="views-stats" class="stats-bar hidden">
         <span id="views-count"></span>
-        <span id="views-hint">applied top → bottom</span>
+        <span id="views-hint">◆ base · ↳ inherited · top → bottom</span>
       </div>
 
       <div id="views-list" class="list-wrap hidden"></div>
 
       <div id="views-empty" class="empty-state">
         <div class="empty-icon">🧬</div>
-        <p id="views-empty-msg">Open an Odoo form view to see every<br />view composing it, in resolution order</p>
+        <p id="views-empty-msg">Open any Odoo view (form, list, kanban…) to see every<br />view composing it, in resolution order</p>
       </div>
     </section>
 
     <!-- ══ PANE: ACCESS ═════════════════════════════════════════ -->
     <section id="pane-access" class="pane hidden">
       <div id="access-eff" class="eff-bar hidden">
-        <span class="pill-label">YOUR ACCESS</span>
+        <span class="pill-label" title="Model-level ACL (ir.model.access) for your groups. Record rules are listed separately below and are NOT folded into these chips.">YOUR ACCESS<span class="pill-note">· model ACL</span></span>
         <span id="eff-chips" class="eff-chips"></span>
         <span id="eff-user" class="eff-user"></span>
       </div>

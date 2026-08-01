@@ -7,41 +7,101 @@
  * via CustomEvent.
  *
  * Two jobs:
- *   1. Model + form-view detection (unchanged) — event 'odoo-field-inspector:rpc'.
- *   2. RPC monitor (2.3): time EVERY /web/dataset/call_kw and emit lightweight
- *      metadata (model.method, duration, record count, status) as
- *      'odoo-field-inspector:rpc-call'. Metadata only — never record values.
- *      Responses are cloned (never consumed).
+ *   1. Model + form-view detection            → 'odoo-field-inspector:rpc'
+ *   2. RPC monitor (metadata only, never
+ *      record values; responses are cloned,
+ *      never consumed)                        → 'odoo-field-inspector:rpc-call'
+ *
+ * 2.4 changes
+ *   • IDEMPOTENT. Re-injection (panel "Enable" pressed twice, or a race with the
+ *     persisted registration) used to wrap fetch twice and emit every call twice,
+ *     which inflated the N+1 detector past its ≥5 threshold on 3 real calls.
+ *   • Duration is captured at HEADERS-RECEIVED, not after our own JSON.parse, so
+ *     the monitor reports server time instead of server time + X-Ray overhead.
+ *   • Large response bodies are NOT parsed. Cloning + parsing a multi-MB POS
+ *     load_data on the page you are profiling distorts the thing being measured.
+ *   • Model detection separates STRONG signals (view methods, web_read, web_save)
+ *     from WEAK ones (bare read/write/create/onchange, needed for v14–16). Weak
+ *     signals from infrastructure models no longer re-point the whole panel.
+ *   • call_button is intercepted: button-triggered server calls were invisible.
+ *   • Pause is honoured here, not just in the panel, so a paused monitor costs
+ *     the page nothing.
  */
 (function () {
   'use strict';
 
-  const EVENT_MODEL = 'odoo-field-inspector:rpc';
-  const EVENT_CALL  = 'odoo-field-inspector:rpc-call';
+  // ── Idempotence ──────────────────────────────────────────────────────────
+  // Must come first: everything below mutates page globals.
+  if (window.__odooXrayRpcPatched) return;
+  window.__odooXrayRpcPatched = true;
 
-  // Model-detection triggers. search_read/name_search are excluded on purpose:
-  // M2O dropdowns fire them constantly and would flip the detected model.
-  const WATCHED = new Set([
-    'load_views', 'get_views', 'get_view',
-    'web_read', 'read', 'write', 'create', 'onchange',
-  ]);
-  const VIEW_METHODS = new Set(['get_views', 'load_views']);
+  const EVENT_MODEL   = 'odoo-field-inspector:rpc';
+  const EVENT_CALL    = 'odoo-field-inspector:rpc-call';
+  const EVENT_CONTROL = 'odoo-xray:rpc-control';
+
+  // Methods that identify the model the user is actually looking at.
+  // STRONG: the webclient only calls these for the screen in front of you.
+  //   v14–16 → load_views / fields_view_get / read
+  //   v17+   → get_views / web_read / web_save
+  const VIEW_METHODS = new Set(['get_views', 'load_views', 'get_view', 'fields_view_get']);
+  const STRONG = new Set([...VIEW_METHODS, 'web_read', 'web_save']);
+  // WEAK: real signals on older versions, but also fired constantly in the
+  // background. search_read / name_search stay excluded entirely — m2o dropdowns
+  // fire them nonstop and would flip the detected model on every keystroke.
+  const WEAK = new Set(['read', 'write', 'create', 'onchange']);
+
+  // Background chatter. Applied to WEAK signals only: a get_views on ir.ui.view
+  // means the user navigated to Technical › Views and wants to inspect it; a bare
+  // read on ir.ui.view is the webclient loading itself.
+  const NOISE_MODEL =
+    /^(?:ir\.|bus\.|web_tour\.|web_editor\.|mail\.(?:message|thread|activity|followers|notification)|res\.(?:users|company|lang|currency)$)/;
+
   const MODEL_RE = /^[a-z0-9_]+(\.[a-z0-9_]+)+$/;
 
-  // SECURITY: injected into every page (Odoo can live anywhere), so the match
-  // must be strict — require same origin AND an exact path prefix, so a
-  // cross-origin URL like https://evil.tld/track?u=/web/dataset/call_kw is ignored.
+  // Only parse bodies up to this size. Above it we still time and count the call,
+  // we just report recs = null instead of stalling the page to count them.
+  const MAX_PARSE_BYTES = 256 * 1024;
+
+  let recording = true;
+  window.addEventListener(EVENT_CONTROL, (e) => {
+    try { recording = e?.detail?.recording !== false; } catch { /* ignore */ }
+  });
+
+  // SECURITY: injected into every granted page (Odoo can live anywhere), so the
+  // match must be strict — same origin AND an exact path, so a cross-origin URL
+  // like https://evil.tld/track?u=/web/dataset/call_kw is ignored.
   function isOdooRPC(url) {
     try {
       const u = new URL(url, window.location.href);
       if (u.origin !== window.location.origin) return false;
-      return u.pathname === '/web/dataset/call_kw'
-          || u.pathname.startsWith('/web/dataset/call_kw/')
-          || u.pathname === '/web/dataset/call';
+      const p = u.pathname;
+      return p === '/web/dataset/call_kw'
+          || p.startsWith('/web/dataset/call_kw/')
+          || p === '/web/dataset/call'
+          || p === '/web/dataset/call_button';
     } catch { return false; }
   }
 
-  /** {model, method} for ANY call_kw (used by the monitor); null if not one. */
+  const isButton = (url) => {
+    try { return new URL(url, window.location.href).pathname === '/web/dataset/call_button'; }
+    catch { return false; }
+  };
+
+  // X-Ray's side panel proxies its own reads through the page (content_script.js),
+  // tagged with this header. Skip them: they must not appear in the RPC monitor or
+  // re-point the detected model. Header travels only on our same-origin fetch;
+  // a real webclient call never carries it.
+  function isSelfRequest(init) {
+    try {
+      const h = init && init.headers;
+      if (!h) return false;
+      if (typeof h.get === 'function') return !!h.get('x-odoo-xray');
+      for (const k in h) if (k.toLowerCase() === 'x-odoo-xray') return true;
+    } catch { /* ignore */ }
+    return false;
+  }
+
+  /** {model, method} for any call_kw / call_button; null if not one. */
   function parseCall(bodyStr) {
     try {
       const p = JSON.parse(bodyStr)?.params || {};
@@ -51,13 +111,22 @@
     } catch { return null; }
   }
 
-  /** form view id out of a get_views (v17+) or load_views (v14–16) result */
+  /** Should this call re-point the panel at call.model? */
+  function shouldAnnounce(call) {
+    if (!MODEL_RE.test(call.model)) return false;
+    if (STRONG.has(call.method)) return true;
+    if (WEAK.has(call.method)) return !NOISE_MODEL.test(call.model);
+    return false;
+  }
+
+  /** form view id out of a get_views (v16+) or load_views (v14–16) result */
   function viewIdFromResult(result) {
     try {
-      const form = result?.views?.form;            // v17+
+      const form = result?.views?.form;            // v16+
       if (form && form.id) return form.id;
-      const legacy = result?.fields_views?.form;   // v14–16
+      const legacy = result?.fields_views?.form;   // v14–15
       if (legacy && legacy.view_id) return legacy.view_id;
+      if (result && result.view_id) return result.view_id;   // fields_view_get
     } catch { /* ignore */ }
     return null;
   }
@@ -74,43 +143,66 @@
 
   const announce = (model, viewId) => {
     if (!model) return;
-    window.dispatchEvent(new CustomEvent(EVENT_MODEL, { detail: { model, viewId: viewId || null } }));
+    window.dispatchEvent(new CustomEvent(EVENT_MODEL, {
+      detail: { model, viewId: viewId || null },
+    }));
   };
 
-  const emitCall = (call, dur, recs, status) => {
+  const emitCall = (call, dur, recs, status, kind) => {
+    if (!recording) return;
     window.dispatchEvent(new CustomEvent(EVENT_CALL, { detail: {
-      model: call.model, method: call.method,
+      model: call.model,
+      method: call.method,
       dur: Math.max(0, Math.round(dur)),
       recs: recs == null ? null : recs,
       status,
+      kind: kind || 'rpc',
     } }));
   };
 
-  /** shared post-response handling: detection view-id + monitor emit (one clone) */
-  function handleResponse(call, t0, res) {
-    if (WATCHED.has(call.method) && MODEL_RE.test(call.model) && !VIEW_METHODS.has(call.method)) {
-      announce(call.model, null);                  // cheap: from request alone
+  /**
+   * Post-response handling.
+   * `dur` is measured by the caller at headers-received — do not recompute it
+   * here, or every number in the monitor includes our own parse time.
+   */
+  function handleResponse(call, dur, res, kind) {
+    const needsBody = VIEW_METHODS.has(call.method);       // detection needs the view id
+    const wantsBody = recording;                           // monitor wants recs + error flag
+
+    if (shouldAnnounce(call) && !needsBody) announce(call.model, null);
+
+    if (!needsBody && !wantsBody) return;
+
+    // Don't drag a huge payload through a second parse just to count rows.
+    let len = 0;
+    try { len = Number(res.headers.get('content-length')) || 0; } catch { /* ignore */ }
+    if (!needsBody && len > MAX_PARSE_BYTES) {
+      return emitCall(call, dur, null, res.ok ? 'ok' : 'error', kind);
     }
+
     res.clone().json()
       .then((j) => {
-        if (VIEW_METHODS.has(call.method) && MODEL_RE.test(call.model)) {
+        if (needsBody && shouldAnnounce(call)) {
           announce(call.model, viewIdFromResult(j?.result));
         }
-        emitCall(call, performance.now() - t0, recCount(j?.result), j?.error ? 'error' : 'ok');
+        emitCall(call, dur, recCount(j?.result), j?.error ? 'error' : 'ok', kind);
       })
-      .catch(() => emitCall(call, performance.now() - t0, null, 'ok'));
+      .catch(() => emitCall(call, dur, null, res.ok ? 'ok' : 'error', kind));
   }
 
   // ── fetch ───────────────────────────────────────────────────────────────
   const _fetch = window.fetch;
   window.fetch = async function (...args) {
-    let call = null, t0 = 0;
+    let call = null, t0 = 0, kind = 'rpc';
     try {
       const [input, init] = args;
       const url = typeof input === 'string' ? input : (input?.url ?? '');
-      if (isOdooRPC(url)) {
+      if (isOdooRPC(url) && !isSelfRequest(init)) {
         const body = typeof init?.body === 'string' ? init.body : null;
-        if (body) call = parseCall(body);
+        if (body) {
+          call = parseCall(body);
+          if (call && isButton(url)) kind = 'button';
+        }
       }
     } catch { /* never block the page */ }
 
@@ -119,10 +211,13 @@
     try {
       res = await _fetch.apply(this, args);
     } catch (e) {
-      if (call) emitCall(call, performance.now() - t0, null, 'error');
+      if (call) emitCall(call, performance.now() - t0, null, 'error', kind);
       throw e;
     }
-    if (call) handleResponse(call, t0, res);
+    if (call) {
+      const dur = performance.now() - t0;         // headers received — server time
+      try { handleResponse(call, dur, res, kind); } catch { /* never block */ }
+    }
     return res;
   };
 
@@ -140,16 +235,27 @@
       if (isOdooRPC(this.__odooUrl) && typeof body === 'string') {
         const call = parseCall(body);
         if (call) {
+          const kind = isButton(this.__odooUrl) ? 'button' : 'rpc';
           const t0 = performance.now();
-          this.addEventListener('load', () => {
-            let j = null;
-            try { j = JSON.parse(this.responseText); } catch { /* ignore */ }
-            if (WATCHED.has(call.method) && MODEL_RE.test(call.model)) {
-              announce(call.model, VIEW_METHODS.has(call.method) ? viewIdFromResult(j?.result) : null);
-            }
-            emitCall(call, performance.now() - t0, recCount(j?.result), j?.error ? 'error' : 'ok');
+          let dur = 0;
+          // readyState 2 = HEADERS_RECEIVED — the fetch path's equivalent.
+          this.addEventListener('readystatechange', () => {
+            if (this.readyState === 2 && !dur) dur = performance.now() - t0;
           });
-          this.addEventListener('error', () => emitCall(call, performance.now() - t0, null, 'error'));
+          this.addEventListener('load', () => {
+            if (!dur) dur = performance.now() - t0;
+            const needsBody = VIEW_METHODS.has(call.method);
+            let j = null;
+            if (needsBody || (recording && this.responseText.length <= MAX_PARSE_BYTES)) {
+              try { j = JSON.parse(this.responseText); } catch { /* ignore */ }
+            }
+            if (shouldAnnounce(call)) {
+              announce(call.model, needsBody ? viewIdFromResult(j?.result) : null);
+            }
+            emitCall(call, dur, recCount(j?.result), j?.error ? 'error' : 'ok', kind);
+          });
+          this.addEventListener('error', () =>
+            emitCall(call, dur || performance.now() - t0, null, 'error', kind));
         }
       }
     } catch { /* never block the page */ }

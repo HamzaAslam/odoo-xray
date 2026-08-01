@@ -44,7 +44,7 @@ You add a field in XML. It doesn't render. Somewhere among the many views compos
 form, one is overriding your XPath — and finding which one normally means Developer Mode,
 Edit View, noting external IDs, and cross-referencing modules by hand.
 
-Inspector answers it in a side panel, next to the record.
+X-Ray answers it in a side panel, next to the record.
 
 VIEWS
 • Every ir.ui.view composing the current form, in real resolution order (the same
@@ -98,7 +98,7 @@ the Odoo record currently open in the user's browser tab.
 | `sidePanel` | The extension's entire user interface is a side panel. |
 | `storage` | Stores the model name and view id detected on the current page, and the user's text-size preference. No personal data is stored. |
 | `scripting` | Used to register the two content scripts (JSON-RPC observer and relay) on the Odoo hosts the user has explicitly enabled, via chrome.scripting.registerContentScripts. Scripts never run on hosts the user has not enabled. |
-| `activeTab` | Used only when the user clicks the toolbar icon: it lets the extension read the URL of that one tab, so the panel can offer to enable Inspector for that specific Odoo host. |
+| `activeTab` | Used only when the user clicks the toolbar icon: it lets the extension read the URL of that one tab, so the panel can offer to enable X-Ray for that specific Odoo host. |
 | **Host permissions** (`http://*/*`, `https://*/*`, declared as **optional**) | Odoo is self-hosted, so its domain cannot be known in advance — it may be erp.company.com, an odoo.sh subdomain, or localhost. The extension therefore declares these as OPTIONAL host permissions and requests access to ONE host at a time, only after the user clicks "Enable" for that host. On an enabled host it reads the Odoo web client's own JSON-RPC calls to detect which model and view the user is looking at, and makes read-only RPC calls (fields_get, search_read, read, get_views, has_access) to that same origin to display the metadata. Nothing is written, and no data leaves the browser. |
 | Remote code | **No, I am not using remote code.** All logic is contained in the package. |
 

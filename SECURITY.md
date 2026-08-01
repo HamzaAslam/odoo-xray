@@ -1,4 +1,4 @@
-# Security notes — Odoo Inspector
+# Security notes — Odoo X-Ray
 
 ## What the extension can touch
 
@@ -89,3 +89,34 @@ scripts for it. The extension therefore cannot read a site you have not explicit
 
 Email hamzaaslam38950@gmail.com. Please don't open a public issue for anything exploitable —
 I'll credit you in the changelog once it's fixed.
+
+## Read-only is enforced in code (2.4.0)
+
+Before 2.4.0, "it never writes" was a property of what the panel happened to ask
+for. The panel's RPC proxy in `content_script.js` would forward any `/web/*` POST
+with an arbitrary body — including `call_kw` with `write` or `unlink`. That was
+never reachable from a page (only the extension's own pages can message a content
+script, and external messaging is not enabled), but a documented guarantee should
+live in code rather than prose.
+
+The proxy now enforces two allowlists:
+
+```js
+ALLOWED_PATHS = { '/web/dataset/call_kw', '/web/session/get_session_info' }
+READ_METHODS  = { read, search_read, search_count, fields_get,
+                  get_views, get_view, load_views, fields_view_get,
+                  has_access, check_access_rights }
+```
+
+Anything else is rejected before a request is made. Adding a write method to
+`READ_METHODS` is the only way to make this extension capable of writing to your
+database, which makes it a one-line, visible change in any diff or store review.
+
+## Host grants are per-host, not per-port
+
+Chrome match patterns cannot contain a port, so granting access to an Odoo server
+on `http://localhost:8069` necessarily grants `http://localhost/*` — every port on
+that host. On a developer machine that includes any other local service you happen
+to be running. This is a Chrome constraint, not a choice; if it matters, run Odoo
+on a dedicated hostname and grant that instead. Grants are revocable at any time
+from the extension's options page or `chrome://extensions`.

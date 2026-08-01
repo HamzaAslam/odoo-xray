@@ -1,12 +1,12 @@
-# Privacy Policy — Inspector for Odoo
+# Privacy Policy — Odoo X-Ray
 
 **Last updated: 14 July 2026**
 
-**Inspector for Odoo does not collect, store, transmit, share or sell any user data.**
+**Odoo X-Ray does not collect, store, transmit, share or sell any user data.**
 
 ## What the extension does
 
-Inspector for Odoo is a developer tool. When you enable it on an Odoo instance, it
+Odoo X-Ray is a developer tool. When you enable it on an Odoo instance, it
 reads technical metadata about the record you are looking at (fields, views, access
 rules) and displays it in a side panel.
 
@@ -69,4 +69,4 @@ Any change to this policy will be published in this file in the public repositor
 
 ## Contact
 
-hamzaaslam38950@gmail.com · https://github.com/HamzaAslam/odoo-inspector/issues
+hamzaaslam38950@gmail.com · https://github.com/HamzaAslam/odoo-xray/issues

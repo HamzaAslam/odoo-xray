@@ -104,6 +104,7 @@ let extrasAvailable = true;
 let extrasWarned = false;
 
 let viewsData = null;    // [{id,name,mode,priority,active,groups_id,arch,targets,module,xmlid,depth,isCurrent}]
+let viewsViewType = 'form';   // the view type the Views tab resolved (form/list/kanban/…)
 let accessData = null;   // {acls, rules, eff, uid, login}
 let triggersData = null; // {auto, srv, cron, con} — each array | null (not readable)
 let mapRendered = false;
@@ -133,6 +134,8 @@ const CORE_MODULES = new Set([
 ]);
 
 // ── Utils ───────────────────────────────────────────────────────────────────
+const MODEL_RE = /^[a-z0-9_]+(\.[a-z0-9_]+)+$/;
+
 const modelToTable = (m) => (m ? m.replace(/\./g, '_') : '');
 
 function escHtml(s) {
@@ -150,7 +153,7 @@ function highlight(html, query) {
 const copyText = (t) => navigator.clipboard.writeText(t || '').catch(() => {});
 
 const copyBtn = (text, title = 'Copy') =>
-  `<button class="copy-btn" data-copy="${escHtml(text)}" title="${escHtml(title)}">⎘</button>`;
+  `<button class="copy-btn" data-copy="${escHtml(text)}" title="${escHtml(title)}">⧉</button>`;
 
 function showAlert(msg, type = 'error') {
   elAlert.textContent = msg;
@@ -205,6 +208,19 @@ async function pageRpc(path, body) {
   return resp.data;
 }
 
+/** Which view type is rendered on the page right now (form/list/kanban/…).
+ *  Read from the page DOM by the content script; null → caller defaults to form. */
+async function activeViewType() {
+  const tabId = ctx.tabId || tabCtx.tabId;
+  if (!tabId) return null;
+  try {
+    const resp = await chrome.tabs.sendMessage(tabId, { type: 'ODOO_ACTIVE_VIEW', origin: ctx.origin });
+    return resp?.ok ? (resp.viewType || null) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function callKw(model, method, args = [], kwargs = {}) {
   const json = await pageRpc('/web/dataset/call_kw', {
     jsonrpc: '2.0', method: 'call', id: Date.now(),
@@ -245,6 +261,26 @@ async function safeSearchRead(model, domain, wish, kw = {}) {
   const fields = wish.filter((f) => present.has(f));
   if (!fields.length) fields.push('display_name');   // display_name always exists
   return searchRead(model, domain, fields, kw);      // rule/ACL denial → caller catches
+}
+
+/**
+ * safeSearchRead that never throws and PRESERVES the reason it failed.
+ *
+ * The old code wrapped these reads in `.catch(() => null)` and rendered every
+ * failure as "not readable for this user". An `Invalid field` from a version
+ * rename then looked like a permissions problem and sent people hunting ACLs
+ * that were fine. For a diagnostic tool that is the worst possible failure mode.
+ *
+ * Returns {rows, err}: rows === null means nothing was read, err says why.
+ */
+async function trySearchRead(model, domain, wish, kw = {}) {
+  try {
+    const rows = await safeSearchRead(model, domain, wish, kw);
+    if (rows === null) return { rows: null, err: `${model} is not readable for this user` };
+    return { rows, err: null };
+  } catch (e) {
+    return { rows: null, err: e?.message || String(e) };
+  }
 }
 
 /**
@@ -322,24 +358,34 @@ async function loadModuleKinds() {
   return moduleKind;
 }
 
+/**
+ * ir.module.module is group_system-gated, so for most non-admin users — i.e. most
+ * of this tool's audience — the author map is unavailable and we fall back to a
+ * static list of ~50 well-known core modules. That list cannot possibly cover
+ * Enterprise, so the old fallback labelled every Enterprise module "custom".
+ * A wrong label is worse than no label here: return 'unknown' and say so.
+ */
 function kindOf(mod) {
   if (moduleKind && moduleKind.size) return moduleKind.get(mod) || 'custom';
-  return CORE_MODULES.has(mod) ? 'core' : 'custom';   // fallback heuristic
+  return CORE_MODULES.has(mod) ? 'core' : 'unknown';
 }
+
+const originsVerified = () => !!(moduleKind && moduleKind.size);
 
 function getOriginInfo(modules) {
   if (!extrasAvailable) return { label: 'n/a', cls: 'badge-unknown', isCustom: false };
   if (!modules) return { label: '?', cls: 'badge-unknown', isCustom: false };
   const mods = modules.split(',').map((m) => m.trim()).filter(Boolean);
   if (!mods.length) return { label: '?', cls: 'badge-unknown', isCustom: false };
+
   const nonCore = mods.filter((m) => kindOf(m) !== 'core');
   if (!nonCore.length) return { label: 'core', cls: 'badge-core', isCustom: false };
-  const anyOca = nonCore.every((m) => kindOf(m) === 'oca');
-  return {
-    label: nonCore.join(', '),
-    cls: anyOca ? 'badge-oca' : 'badge-custom',
-    isCustom: true,
-  };
+
+  const kinds = new Set(nonCore.map(kindOf));
+  const cls = kinds.has('unknown') ? 'badge-unknown'
+    : (kinds.size === 1 && kinds.has('oca')) ? 'badge-oca'
+    : 'badge-custom';
+  return { label: nonCore.join(', '), cls, isCustom: true };
 }
 
 // ══ TAB: FIELDS ═════════════════════════════════════════════════════════════
@@ -401,7 +447,7 @@ function renderFields() {
         <div class="cell-row">
           <code class="fname">${escHtml(f.name)}</code>
           ${copyBtn(f.name, 'Copy field name')}
-          <button class="xref-btn" data-xref="${escHtml(f.name)}" title="Which views touch this field?">⧉</button>
+          <button class="xref-btn" data-xref="${escHtml(f.name)}" title="Which views touch this field?">↗</button>
         </div>
         ${f.string ? `<div class="flabel">${escHtml(f.string)}</div>` : ''}
       </td>
@@ -413,6 +459,7 @@ function renderFields() {
         </div>
         ${table ? `<div class="tsub" title="PostgreSQL table">⛁ ${escHtml(table)}${copyBtn(table, 'Copy table name')}</div>` : ''}
       </td>
+      <td class="col-widget">${widgetHtml(f.name)}</td>
       <td class="col-extra">${extraHtml(f)}</td>
       <td class="col-origin">
         <span class="badge ${origin.cls}" title="${escHtml(f.modules || '')}">${escHtml(origin.label)}</span>
@@ -422,9 +469,16 @@ function renderFields() {
 
   const custom = rows.filter((f) => getOriginInfo(f.modules).isCustom).length;
   elCount.textContent = `${rows.length} field${rows.length !== 1 ? 's' : ''}`;
-  elOriginSplit.textContent = custom
-    ? `${rows.length - custom} core · ${custom} custom/OCA`
-    : `${rows.length} core`;
+  if (!originsVerified()) {
+    elOriginSplit.textContent = `${rows.length - custom} known core · ${custom} unverified`;
+    elOriginSplit.title = 'ir.module.module is not readable for this user, so module '
+      + 'origins fall back to a static list of core modules. Needs Settings › Technical.';
+  } else {
+    elOriginSplit.textContent = custom
+      ? `${rows.length - custom} core · ${custom} custom/OCA`
+      : `${rows.length} core`;
+    elOriginSplit.title = '';
+  }
 
   elStatsBar.classList.remove('hidden');
   elTableWrap.classList.remove('hidden');
@@ -459,6 +513,85 @@ async function fetchFieldExtras(model) {
   }
 }
 
+// ── Form widgets ────────────────────────────────────────────────────────────
+// Which JS component renders each field. The COMBINED arch (post-inheritance) is
+// what the client actually renders, and get_views/fields_view_get already return
+// it — so this is the widget the user is looking at, not the one some base view
+// declared before three modules patched it.
+let archWidgets = null;        // Map<field_name, string[]> | null (not fetched / unavailable)
+let archWidgetsModel = null;   // model the map belongs to
+
+async function fetchFormArch() {
+  try {                                     // v16+
+    const r = await callKw(ctx.model, 'get_views', [[[ctx.viewId || false, 'form']]], { options: {} });
+    const f = r?.views?.form;
+    if (f?.arch) return f.arch;
+  } catch { /* fall through */ }
+  try {                                     // v14–v16
+    const kw = { view_type: 'form' };
+    if (ctx.viewId) kw.view_id = ctx.viewId;
+    const r = await callKw(ctx.model, 'fields_view_get', [], kw);
+    if (r?.arch) return r.arch;
+  } catch { /* ignore */ }
+  return null;
+}
+
+/** true when el sits inside an inline subview (<field><list>…<field/></list></field>). */
+function insideField(el) {
+  for (let p = el.parentNode; p && p.nodeType === 1; p = p.parentNode) {
+    if (p.tagName === 'field') return true;
+  }
+  return false;
+}
+
+/** field name → widgets used on it, from the combined arch. */
+function widgetsFromArch(arch) {
+  const map = new Map();
+  let doc;
+  try { doc = new DOMParser().parseFromString(arch, 'text/xml'); } catch { return map; }
+  if (!doc || doc.getElementsByTagName('parsererror').length) return map;
+
+  for (const el of doc.getElementsByTagName('field')) {
+    const name = el.getAttribute('name');
+    if (!name) continue;
+    // Skip fields belonging to an embedded subview — those are the COMODEL's
+    // fields and would collide with same-named fields on this model.
+    if (insideField(el)) continue;
+    if (!map.has(name)) map.set(name, []);
+    const w = el.getAttribute('widget');
+    if (w && !map.get(name).includes(w)) map.get(name).push(w);
+  }
+  return map;
+}
+
+/** Populate archWidgets for the current model. Never throws — the column just
+ *  degrades to "—" if the view can't be read. */
+async function ensureArchWidgets() {
+  if (archWidgets && archWidgetsModel === ctx.model) return archWidgets;
+  archWidgetsModel = ctx.model;
+  try {
+    const arch = await fetchFormArch();
+    archWidgets = arch ? widgetsFromArch(arch) : null;
+  } catch {
+    archWidgets = null;
+  }
+  return archWidgets;
+}
+
+/** Cell content for the Widget column. */
+function widgetHtml(fieldName) {
+  if (!archWidgets) return '<span class="wdg-na" title="form view not readable">—</span>';
+  const w = archWidgets.get(fieldName);
+  if (!w) {
+    return '<span class="wdg-absent" title="this field is not on the form view">not on form</span>';
+  }
+  if (!w.length) {
+    return '<span class="wdg-default" title="no widget= attribute — rendered by the default component for this field type">default</span>';
+  }
+  return w.map((x) =>
+    `<span class="wdg" title="widget=&quot;${escHtml(x)}&quot;">${escHtml(x)}</span>`).join('');
+}
+
 /** Populate allFields (relational fields + ir.model.fields extras) once. */
 async function ensureFields() {
   if (allFields.length) return;
@@ -469,6 +602,7 @@ async function ensureFields() {
     fetchFieldExtras(ctx.model),
   ]);
   await loadModuleKinds();
+  await ensureArchWidgets();
 
   const REL = new Set(['many2one', 'one2many', 'many2many']);
   const ORDER = { many2one: 0, one2many: 1, many2many: 2 };
@@ -508,12 +642,17 @@ function exportCSV() {
     && (!q || `${f.name} ${f.string || ''} ${f.relation || ''}`.toLowerCase().includes(q)));
 
   const head = ['field_name', 'label', 'type', 'comodel', 'db_table', 'relation_table',
-    'column1', 'column2', 'relation_field', 'required', 'readonly', 'store', 'modules'];
-  const body = rows.map((f) => [
-    f.name, f.string || '', f.type, f.relation || '', modelToTable(f.relation),
-    f.relation_table || '', f.column1 || '', f.column2 || '', f.relation_field || '',
-    f.required ? 1 : 0, f.readonly ? 1 : 0, f.store ? 1 : 0, f.modules || '',
-  ]);
+    'column1', 'column2', 'relation_field', 'widget', 'on_form',
+    'required', 'readonly', 'store', 'modules'];
+  const body = rows.map((f) => {
+    const w = archWidgets ? archWidgets.get(f.name) : undefined;
+    return [
+      f.name, f.string || '', f.type, f.relation || '', modelToTable(f.relation),
+      f.relation_table || '', f.column1 || '', f.column2 || '', f.relation_field || '',
+      w && w.length ? w.join(' ') : '', w ? 1 : 0,
+      f.required ? 1 : 0, f.readonly ? 1 : 0, f.store ? 1 : 0, f.modules || '',
+    ];
+  });
 
   const csv = [head, ...body]
     .map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))
@@ -523,7 +662,8 @@ function exportCSV() {
   Object.assign(document.createElement('a'), {
     href: url, download: `${ctx.model || 'odoo'}_relational_fields.csv`,
   }).click();
-  URL.revokeObjectURL(url);
+  // Revoking synchronously races the download in some Chrome builds.
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
 // ══ TAB: VIEWS ══════════════════════════════════════════════════════════════
@@ -543,16 +683,17 @@ async function resolveViewGroupsField() {
   return viewGroupsField;
 }
 
-/** Resolve the form view actually rendered. Prefer the id captured live from the
- *  page's get_views/load_views RPC; else let the server resolve the default. */
-async function resolveViewId() {
-  if (ctx.viewId) return ctx.viewId;
+/** Resolve the view of `viewType` actually rendered. Prefer the id captured live
+ *  from the page's get_views RPC (form only — that's all the interceptor tracks);
+ *  else let the server resolve the default for that type. */
+async function resolveViewId(viewType = 'form') {
+  if (viewType === 'form' && ctx.viewId) return ctx.viewId;
   try {                                     // v17+
-    const r = await callKw(ctx.model, 'get_views', [[[false, 'form']]], { options: {} });
-    return r?.views?.form?.id || null;
+    const r = await callKw(ctx.model, 'get_views', [[[false, viewType]]], { options: {} });
+    return r?.views?.[viewType]?.id || null;
   } catch { /* fall through */ }
   try {                                     // v14–v16
-    const r = await callKw(ctx.model, 'fields_view_get', [], { view_type: 'form' });
+    const r = await callKw(ctx.model, 'fields_view_get', [], { view_type: viewType });
     return r?.view_id || null;
   } catch {
     return null;
@@ -587,12 +728,14 @@ async function loadViews() {
   elViewsEmpty.classList.add('hidden');
 
   try {
+    viewsViewType = (await activeViewType()) || 'form';
+
     const gf = await resolveViewGroupsField();
     const VIEW_FIELDS = gf ? [...VIEW_FIELDS_BASE, gf] : VIEW_FIELDS_BASE;
     const gids = (v) => (gf ? (v[gf] || []) : []);   // normalise → always .groups_id
 
-    const vid = await resolveViewId();
-    if (!vid) throw new Error('Could not resolve a form view for this model.');
+    const vid = await resolveViewId(viewsViewType);
+    if (!vid) throw new Error(`Could not resolve a ${viewsViewType} view for this model.`);
 
     // 1. chain up through inherit_id (primary ancestors, applied root-first)
     const chain = [];
@@ -603,15 +746,19 @@ async function loadViews() {
       cur = pid ? (await callKw('ir.ui.view', 'read', [[pid], VIEW_FIELDS]))[0] : null;
     }
 
-    // 2. all extension descendants, same model — mirrors the recursive CTE in
-    //    ir_ui_view.py::_get_inheriting_views (mode='extension', ORDER BY priority, id)
+    // 2. all extension descendants — mirrors ir_ui_view.py::_get_inheriting_views
+    //    (mode='extension', ORDER BY priority, id). We descend purely by inherit_id:
+    //    ir.ui.view.model is NOT required and inheriting views routinely leave it
+    //    blank (or set to a mixin model), so a ['model','=',ctx.model] clause here
+    //    silently dropped real inherited views. inherit_id already guarantees the
+    //    row belongs to this view tree, so no model filter is needed.
     const byParent = new Map();
     const seen = new Set(chain.map((v) => v.id));
     let frontier = chain.map((v) => v.id);
 
     while (frontier.length) {
       const rows = await searchRead('ir.ui.view',
-        [['inherit_id', 'in', frontier], ['mode', '=', 'extension'], ['model', '=', ctx.model]],
+        [['inherit_id', 'in', frontier], ['mode', '=', 'extension']],
         VIEW_FIELDS,
         { order: 'priority,id', context: { active_test: false } });
       frontier = [];
@@ -647,8 +794,10 @@ async function loadViews() {
       imd = Object.fromEntries(rows.map((r) => [r.res_id, r]));
     } catch { /* no ir.model.data read — module column stays unknown */ }
 
-    await loadModuleKinds();
-    await loadGroupNames(ordered.flatMap((v) => gids(v)));
+    await Promise.all([
+      loadModuleKinds(),
+      loadGroupNames(ordered.flatMap((v) => gids(v))),
+    ]);
 
     viewsData = ordered.map((v) => ({
       ...v,
@@ -693,7 +842,17 @@ function renderViews() {
   elViewsEmpty.classList.add('hidden');
   elViewsList.innerHTML = '';
 
+  let sepDone = false;
   rows.forEach((v, i) => {
+    // Divider between the base/current view(s) and the inherited layers.
+    if (!sepDone && v.mode === 'extension') {
+      const sep = document.createElement('div');
+      sep.className = 'vseparator';
+      sep.innerHTML = '<span>↳ inherited views</span>';
+      elViewsList.appendChild(sep);
+      sepDone = true;
+    }
+
     const kind = v.module ? kindOf(v.module) : null;
     const modCls = kind === 'custom' ? 'vmod' : kind === 'oca' ? 'vmod' : '';
     const groups = (v.groups_id || []).map((g) => groupNames.get(g) || `#${g}`);
@@ -701,13 +860,19 @@ function renderViews() {
     const targets = (q ? v.targets.filter((t) => `${t.sel} ${t.pos}`.toLowerCase().includes(q)) : v.targets);
     const shown = targets.slice(0, 6);
 
+    const isPrimary = v.mode === 'primary';
+    const roleGlyph = isPrimary ? '◆' : '↳';
+    const roleTitle = isPrimary ? 'Base view (primary)' : 'Inherited view (extension)';
+
     const div = document.createElement('div');
-    div.className = `vrow${v.isCurrent ? ' is-current' : ''}${v.active ? '' : ' is-inactive'}${q ? ' is-hit' : ''}`;
+    div.className = `vrow${v.isCurrent ? ' is-current' : ''}${isPrimary ? ' is-primary' : ' is-ext'}${v.active ? '' : ' is-inactive'}${q ? ' is-hit' : ''}`;
     div.style.paddingLeft = `calc(0.6rem + ${v.depth * 0.75}rem)`;
     div.innerHTML = `
       <div class="vrow-head">
         <span class="vseq">${i + 1}.</span>
+        <span class="vrole" title="${roleTitle}">${roleGlyph}</span>
         <span class="vname" title="${escHtml(v.name)}">${highlight(escHtml(v.name), q)}</span>
+        ${v.isCurrent ? '<span class="vtag vtag-current" title="The view actually rendered on this page">★ current</span>' : ''}
         ${copyBtn(v.xmlid || String(v.id), 'Copy external ID')}
       </div>
       <div class="vxml">
@@ -716,9 +881,8 @@ function renderViews() {
           : `<span class="vmod">no external ID</span>`} <span style="opacity:.6">· id ${v.id}</span>
       </div>
       <div class="vmeta">
-        <span class="vtag ${v.mode === 'primary' ? 'vtag-primary' : 'vtag-ext'}">${escHtml(v.mode)}</span>
+        <span class="vtag ${isPrimary ? 'vtag-primary' : 'vtag-ext'}">${isPrimary ? 'base view' : 'inherited'}</span>
         <span class="vtag">prio ${v.priority}</span>
-        ${v.isCurrent ? '<span class="vtag vtag-primary">rendered</span>' : ''}
         ${!v.active ? '<span class="vtag vtag-off">active=False</span>' : ''}
         ${groups.length ? `<span class="vtag vtag-groups" title="applies only to these groups">🔒 ${escHtml(groups.join(', '))}</span>` : ''}
         ${kind && kind !== 'core' ? `<span class="badge badge-${kind}">${escHtml(kind)}</span>` : ''}
@@ -730,7 +894,7 @@ function renderViews() {
     elViewsList.appendChild(div);
   });
 
-  elViewsCount.textContent = `${rows.length} view${rows.length !== 1 ? 's' : ''} compose this form`;
+  elViewsCount.textContent = `${rows.length} view${rows.length !== 1 ? 's' : ''} compose this ${escHtml(viewsViewType)} view`;
   elViewsStats.classList.remove('hidden');
   elViewsList.classList.remove('hidden');
 }
@@ -743,6 +907,40 @@ async function loadGroupNames(ids) {
     const rows = await callKw('res.groups', 'read', [missing, ['display_name']]);
     for (const r of rows) groupNames.set(r.id, r.display_name);
   } catch { /* keep #id fallback */ }
+}
+
+/**
+ * v19 renamed the res.groups m2m links across the ir.* family to the _ids
+ * convention (ir.ui.view.groups_id → group_ids, and the same on
+ * ir.actions.act_window / ir.actions.server / ir.ui.menu — verified on the 19.0
+ * branch). ir.rule's link is historically named `groups`, not `groups_id`, so it
+ * is a separate question, and this code deliberately does not assume an answer:
+ * it asks fields_get which name this server actually has. Same defence as
+ * resolveViewGroupsField() — the Access tab was the one tab that skipped it.
+ */
+let ruleGroupsField;   // undefined = unresolved, then 'group_ids' | 'groups' | null
+async function resolveRuleGroupsField() {
+  if (ruleGroupsField !== undefined) return ruleGroupsField;
+  try {
+    const fg = await callKw('ir.rule', 'fields_get', [['group_ids', 'groups']], { attributes: ['type'] });
+    ruleGroupsField = fg?.group_ids ? 'group_ids' : (fg?.groups ? 'groups' : null);
+  } catch {
+    ruleGroupsField = 'groups';   // legacy default; safeSearchRead still degrades
+  }
+  return ruleGroupsField;
+}
+
+/** Same question for ir.model.access, whose link is a m2o (`group_id`). */
+let aclGroupField;     // undefined = unresolved, then 'group_id' | null
+async function resolveAclGroupField() {
+  if (aclGroupField !== undefined) return aclGroupField;
+  try {
+    const fg = await callKw('ir.model.access', 'fields_get', [['group_id', 'group_ids']], { attributes: ['type'] });
+    aclGroupField = fg?.group_id ? 'group_id' : (fg?.group_ids ? 'group_ids' : null);
+  } catch {
+    aclGroupField = 'group_id';
+  }
+  return aclGroupField;
 }
 
 /** Current user's group ids. v19 renamed res.users.groups_id → group_ids. */
@@ -759,7 +957,12 @@ async function loadMyGroups(uid) {
 
 /** Effective CRUD for the current user on the model.
  *  v18+: has_access(op) (multi → args = [ids, op]).
- *  v14–17: check_access_rights(op, raise_exception=False) (@api.model → args = [op]). */
+ *  v14–17: check_access_rights(op, raise_exception=False) (@api.model → args = [op]).
+ *
+ *  SCOPE: both are called on an EMPTY recordset, so only the ir.model.access
+ *  layer is evaluated — record rules never run against a specific row. This
+ *  answers "can I write to this model at all", not "can I write to THIS record".
+ *  The UI is labelled accordingly; the ir.rule list below it is the other half. */
 async function effectiveAccess(model) {
   const ops = ['read', 'write', 'create', 'unlink'];
   const probe = async (op) => {
@@ -791,17 +994,33 @@ async function loadAccess() {
 
     const eff = await effectiveAccess(ctx.model);
 
-    const [acls, rules] = await Promise.all([
-      searchRead('ir.model.access', [['model_id.model', '=', ctx.model]],
-        ['name', 'group_id', 'perm_read', 'perm_write', 'perm_create', 'perm_unlink', 'active'],
-        { context: { active_test: false } }).catch(() => null),
-      searchRead('ir.rule', [['model_id.model', '=', ctx.model]],
-        ['name', 'groups', 'domain_force', 'perm_read', 'perm_write', 'perm_create', 'perm_unlink', 'active'],
-        { context: { active_test: false } }).catch(() => null),
+    const [rgf, agf] = await Promise.all([resolveRuleGroupsField(), resolveAclGroupField()]);
+
+    const aclWish = ['name', 'perm_read', 'perm_write', 'perm_create', 'perm_unlink', 'active'];
+    if (agf) aclWish.push(agf);
+    const ruleWish = ['name', 'domain_force', 'perm_read', 'perm_write', 'perm_create', 'perm_unlink', 'active'];
+    if (rgf) ruleWish.push(rgf);
+
+    const [aclRes, ruleRes] = await Promise.all([
+      trySearchRead('ir.model.access', [['model_id.model', '=', ctx.model]], aclWish,
+        { context: { active_test: false } }),
+      trySearchRead('ir.rule', [['model_id.model', '=', ctx.model]], ruleWish,
+        { context: { active_test: false } }),
     ]);
 
-    if (acls === null && rules === null) {
-      throw new Error('ir.model.access / ir.rule are not readable for this user.');
+    // Normalise the version-specific link names to one internal shape, so the
+    // renderer never has to know which server it is talking to.
+    const acls = aclRes.rows && aclRes.rows.map((a) => ({
+      ...a,
+      group_id: agf ? a[agf] || false : false,
+    }));
+    const rules = ruleRes.rows && ruleRes.rows.map((r) => ({
+      ...r,
+      groups: rgf ? (Array.isArray(r[rgf]) ? r[rgf] : []) : [],
+    }));
+
+    if (!acls && !rules) {
+      throw new Error(aclRes.err || ruleRes.err || 'ir.model.access / ir.rule are not readable.');
     }
 
     await loadGroupNames([
@@ -820,7 +1039,7 @@ async function loadAccess() {
       for (const r of rows) imd[`${r.model}:${r.res_id}`] = r;
     } catch { /* optional */ }
 
-    accessData = { acls, rules, eff, imd };
+    accessData = { acls, rules, eff, imd, aclErr: aclRes.err, ruleErr: ruleRes.err };
     renderAccess();
   } catch (err) {
     accessData = null;
@@ -839,7 +1058,7 @@ const permChip = (label, val) => {
 
 function renderAccess() {
   if (!accessData) return;
-  const { acls, rules, eff, imd } = accessData;
+  const { acls, rules, eff, imd, aclErr, ruleErr } = accessData;
 
   elEffChips.innerHTML = ['read', 'write', 'create', 'unlink'].map((o) => permChip(o, eff[o])).join('');
   elEffUser.textContent = session?.login ? `uid ${session.uid} · ${session.login}` : '';
@@ -848,7 +1067,7 @@ function renderAccess() {
   // ── ir.model.access
   elAclList.innerHTML = '';
   if (!acls) {
-    elAclList.innerHTML = '<div class="arow"><span class="agroup">not readable for this user</span></div>';
+    elAclList.innerHTML = `<div class="arow"><span class="agroup">${escHtml(aclErr || 'not readable for this user')}</span></div>`;
     elAclCount.textContent = '—';
   } else if (!acls.length) {
     elAclList.innerHTML = '<div class="arow"><span class="agroup">No ACL row → only superuser can touch this model.</span></div>';
@@ -882,7 +1101,7 @@ function renderAccess() {
   // ── ir.rule
   elRuleList.innerHTML = '';
   if (!rules) {
-    elRuleList.innerHTML = '<div class="arow"><span class="agroup">not readable for this user</span></div>';
+    elRuleList.innerHTML = `<div class="arow"><span class="agroup">${escHtml(ruleErr || 'not readable for this user')}</span></div>`;
     elRuleCount.textContent = '—';
   } else if (!rules.length) {
     elRuleList.innerHTML = '<div class="arow"><span class="agroup">No record rule — every row of this model is visible.</span></div>';
@@ -1096,8 +1315,9 @@ async function loadTriggers() {
       safeSearchRead('base.automation', [['model_id.model', '=', model]],
         ['name', 'active', 'trigger', 'filter_domain', 'action_server_id'],
         { context: { active_test: false } }).catch(() => null),
-      safeSearchRead('ir.actions.server', [['model_id.model', '=', model]],
-        ['name', 'state', 'usage', 'code']).catch(() => null),
+      safeSearchRead('ir.actions.server',
+        ['|', ['model_id.model', '=', model], ['binding_model_id.model', '=', model]],
+        ['name', 'state', 'usage', 'code', 'model_name', 'binding_model_id']).catch(() => null),
       safeSearchRead('ir.cron', [['model_id.model', '=', model]],
         ['name', 'active', 'interval_number', 'interval_type', 'nextcall'],
         { context: { active_test: false } }).catch(() => null),
@@ -1105,9 +1325,15 @@ async function loadTriggers() {
         ['name', 'type', 'definition', 'message']).catch(() => null),
     ]);
 
-    // Drop server actions that are really crons / automations (listed separately).
+    // Hide only backers that already have their own section (crons, automations).
+    // Everything else stays — including contextual/cog-menu actions reached via
+    // binding_model_id, whose model_id points at another model (usage is
+    // ir_actions_server for those). 'contextual' = bound to this model but defined
+    // elsewhere; model_name is the stored related model_id.model (may be absent on
+    // older servers, in which case we simply don't badge).
     const srvClean = Array.isArray(srv)
-      ? srv.filter((a) => !a.usage || a.usage === 'ir_actions_server')
+      ? srv.filter((a) => a.usage !== 'ir_cron' && a.usage !== 'base_automation')
+           .map((a) => ({ ...a, contextual: a.model_name ? a.model_name !== model : false }))
       : srv;
 
     // External IDs (module.name) so devs can locate each record in code / DB.
@@ -1213,13 +1439,14 @@ function renderTriggers() {
       </div>`;
   }));
 
-  elTrigWrap.appendChild(trigSection('ir.actions.server', 'server actions (standalone)', srv, (a) => {
+  elTrigWrap.appendChild(trigSection('ir.actions.server', 'server actions + contextual (cog-menu) actions', srv, (a) => {
     const isCode = a.state === 'code' || (!a.state && a.code);
     return `
       <div class="arow">
         <div class="arow-head">
           <span class="aname">${escHtml(a.name)}</span>
           ${trigBadge(a.state || 'action', 'tb-state')}
+          ${a.contextual ? trigBadge('contextual', 'tb-trigger') : ''}
         </div>
         ${isCode && a.code ? `<div class="adomain">${escHtml(codePreview(a.code))}</div>` : ''}
         ${xrefLine('ir.actions.server', a.id, xref)}
@@ -1270,6 +1497,7 @@ function ingestRpc(msg) {
     dur: Number.isFinite(msg.dur) ? msg.dur : null,
     recs: Number.isInteger(msg.recs) ? msg.recs : null,
     status: msg.status === 'error' ? 'error' : 'ok',
+    kind: msg.kind === 'button' ? 'button' : 'rpc',
   });
   if (rpcLog.length > RPC_MAX) rpcLog.splice(0, rpcLog.length - RPC_MAX);
   if (activeTab === 'rpc') queueRpcRender();
@@ -1320,7 +1548,7 @@ function renderRpc() {
     return `
       <div class="rpc-row${r.status === 'error' ? ' is-err' : ''}">
         <span class="rpc-time">${t}</span>
-        <span class="rpc-method">${escHtml(r.method)}${nplus ? '<span class="rpc-nplus" title="fired repeatedly — possible N+1">N+</span>' : ''}</span>
+        <span class="rpc-method">${r.kind === 'button' ? '<span class="rpc-btn" title="call_button — triggered by a button in the UI">BTN</span>' : ''}${escHtml(r.method)}${nplus ? '<span class="rpc-nplus" title="fired repeatedly — possible N+1">N+</span>' : ''}</span>
         <code class="rpc-model">${escHtml(r.model)}</code>
         <span class="rpc-dur ${durClass(r.dur)}">${dur}</span>
         <span class="rpc-recs" title="records returned">${recs}</span>
@@ -1329,7 +1557,19 @@ function renderRpc() {
   elRpcWrap.classList.remove('hidden');
 }
 
-function toggleRpcRecord() { rpcRecording = !rpcRecording; renderRpc(); }
+/**
+ * Pause used to be panel-side only: the page kept intercepting, cloning and
+ * parsing every response while the user thought recording had stopped. Push the
+ * flag down so "paused" actually means zero overhead on the page.
+ */
+function pushRpcControl() {
+  const tabId = ctx.tabId || tabCtx.tabId;
+  if (!tabId) return;
+  chrome.tabs.sendMessage(tabId, { type: 'ODOO_RPC_CONTROL', recording: rpcRecording })
+    .catch(() => { /* page not injected yet — it defaults to recording */ });
+}
+
+function toggleRpcRecord() { rpcRecording = !rpcRecording; pushRpcControl(); renderRpc(); }
 function clearRpc() { rpcLog = []; renderRpc(); }
 
 // ══ Tabs / model change ═════════════════════════════════════════════════════
@@ -1355,12 +1595,31 @@ async function ensureTabLoaded() {
   else if (activeTab === 'triggers' && !triggersData) loadTriggers();
 }
 
-const MODEL_RE = /^[a-z0-9_]+(\.[a-z0-9_]+)+$/;
+/**
+ * Everything cached here is a property of ONE Odoo server: the field schema, the
+ * module→kind map, group names, and the resolved version-specific field names.
+ * Carrying them across a switch to a second instance produced silently wrong
+ * badges and stale "Invalid field" decisions. Origin change → drop the lot.
+ */
+function resetServerCaches() {
+  _fieldsCache.clear();
+  moduleKind = null;
+  groupNames = new Map();
+  myGroupIds = new Set();
+  viewGroupsField = undefined;
+  ruleGroupsField = undefined;
+  aclGroupField = undefined;
+  archWidgets = null;
+  archWidgetsModel = null;
+}
 
 async function onModel(model, origin, viewId, tabId) {
   if (!MODEL_RE.test(model || '') || !/^https?:\/\//.test(origin || '')) return;
 
-  if (origin !== ctx.origin) rpcLog = [];   // new page → fresh RPC monitor
+  if (origin !== ctx.origin) {
+    rpcLog = [];                            // new page → fresh RPC monitor
+    resetServerCaches();
+  }
 
   const changed = model !== ctx.model || origin !== ctx.origin;
   ctx = {
@@ -1388,7 +1647,7 @@ async function onModel(model, origin, viewId, tabId) {
 
 function refreshCurrent() {
   if (!ctx.model) return;
-  if (activeTab === 'fields') { allFields = []; loadFields(); }
+  if (activeTab === 'fields') { allFields = []; archWidgets = null; archWidgetsModel = null; loadFields(); }
   else if (activeTab === 'map') { allFields = []; mapRendered = false; loadMap(); }
   else if (activeTab === 'views') { viewsData = null; loadViews(); }
   else if (activeTab === 'access') { accessData = null; loadAccess(); }
@@ -1469,7 +1728,7 @@ async function route() {
     }
     return showGate({
       title: 'Enable on this site',
-      msg: 'Inspector needs read access to this host to see the Odoo webclient\u2019s own requests. It is granted only for this host, and you can revoke it any time.',
+      msg: 'X-Ray needs read access to this host to see the Odoo webclient\u2019s own requests. It is granted only for this host, and you can revoke it any time.',
       host: new URL(tabCtx.origin).host,
       enable: true,
       options: true,
@@ -1479,7 +1738,7 @@ async function route() {
   // 3. panel opened without a known tab
   showGate({
     title: 'Open an Odoo tab',
-    msg: 'Go to your Odoo instance and click the Inspector icon in the toolbar.',
+    msg: 'Go to your Odoo instance and click the X-Ray icon in the toolbar.',
     options: true,
   });
 }
