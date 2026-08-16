@@ -1,15 +1,22 @@
 /**
- * Odoo X-Ray — panel.js   (v1.1.0)
+ * Odoo X-Ray — panel.js   (v2.8.6)
  *
- * Three tabs, all driven by the model detected by content_script/rpc_interceptor:
- *   Fields — relational fields (M2O/O2M/M2M) + comodel, DB table, inverse, origin
- *   Views  — every ir.ui.view composing the current form, in RESOLUTION ORDER,
- *            with owning module, xpath targets and group restrictions
- *   Access — ir.model.access + ir.rule for the model, plus the current user's
- *            EFFECTIVE CRUD (answers "why can't I edit this")
+ * Seven tabs, all driven by the model detected by content_script/rpc_interceptor:
+ *   Fields   — relational fields (M2O/O2M/M2M) + comodel, DB table, inverse,
+ *              rendering widget, origin module
+ *   Map      — the same relations drawn as an ER diagram, click-through
+ *   Views    — every ir.ui.view composing the CURRENT view type, in RESOLUTION
+ *              ORDER, with owning module, xpath targets and group restrictions
+ *   Access   — ir.model.access + ir.rule for the model, plus the current user's
+ *              EFFECTIVE CRUD (answers "why can't I edit this")
+ *   Triggers — base.automation / ir.actions.server / ir.cron / SQL constraints
+ *   RPC      — live call_kw + call_button monitor with N+1 detection
+ *   Trace    — snapshot of the client JS module loader (load order, patches,
+ *              failed / stuck modules)
  *
- * Version policy (Odoo 14 → 19): nothing is assumed. Every call whose signature
- * changed across versions is a try-chain, newest first, degrading silently:
+ * Version policy (Odoo 14 → 19): nothing is assumed, and nothing branches on a
+ * version NUMBER. Every call or column whose name changed is resolved against
+ * THIS server (fields_get) or tried newest-first and degraded silently:
  *   get_views (v17+)          → fields_view_get (v14–16)
  *   has_access (v18+)         → check_access_rights (v14–17)
  *   res.users.groups_id (≤18) → group_ids (v19)
@@ -28,6 +35,7 @@ const elLoading    = $('loading');
 const elLoadingMsg = $('loading-msg');
 const btnRefresh   = $('btn-refresh');
 const btnCopyModel = $('btn-copy-model');
+const btnUnpin     = $('btn-unpin');
 
 // fields pane
 const elStatsBar    = $('stats-bar');
@@ -83,6 +91,18 @@ const elRpcHot    = $('rpc-hot');
 const elRpcWrap   = $('rpc-wrap');
 const elRpcEmpty  = $('rpc-empty');
 
+// trace pane (JS module loader)
+const elTraceRefresh = $('trace-refresh');
+const elTraceSearch  = $('trace-search');
+const elTraceIssues  = $('trace-issues-only');
+const elTraceShowCore = $('trace-show-core');
+const elTracePatches = $('trace-patches-only');   // custom (non-core) patch() modules only
+const elTraceStats   = $('trace-stats');
+const elTraceCount   = $('trace-count');
+const elTraceWrap    = $('trace-wrap');
+const elTraceEmpty    = $('trace-empty');
+const elTraceMsg      = $('trace-empty-msg');
+
 // permission gate
 const elGate      = $('gate');
 const elGateTitle = $('gate-title');
@@ -105,10 +125,16 @@ let extrasWarned = false;
 
 let viewsData = null;    // [{id,name,mode,priority,active,groups_id,arch,targets,module,xmlid,depth,isCurrent}]
 let viewsViewType = 'form';   // the view type the Views tab resolved (form/list/kanban/…)
+let viewsLoading = false;     // one loadViews() at a time; a request during a load coalesces
+let viewsReloadPending = false;
+let pageViewType = null;      // view type last reported by the page (see onPageViewType)
+let widgetsStale = false;     // the Widget column was read from a view type no longer on screen
+let traceData = null;    // { ok, order[], modules[], stats } from the JS module loader
 let accessData = null;   // {acls, rules, eff, uid, login}
 let triggersData = null; // {auto, srv, cron, con} — each array | null (not readable)
 let mapRendered = false;
 let modelHistory = [];   // model names, for the Map "back" button
+let pinnedModel = false; // true while the user is exploring from the Map (see setPinned)
 let erdRedraw = null;    // recompute ERD connector lines, or null
 let _erdObserver = null;
 
@@ -118,7 +144,8 @@ let rpcRecording = true;
 let _rpcRenderQueued = false;
 const RPC_MAX = 400;
 let session = null;      // {uid, login, version, major}
-let moduleKind = null;   // Map<module, 'core'|'oca'|'custom'> — from ir.module.module, else null
+let moduleKind = null;   // Map<module, 'core'|'oca'|'custom'|'unknown'> — from ir.module.module, else false
+let moduleMeta = null;   // Map<module, {author, license}> — evidence behind the badge, for tooltips
 let groupNames = new Map();
 let myGroupIds = new Set();
 
@@ -144,10 +171,20 @@ function escHtml(s) {
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+/**
+ * Wrap query hits in <mark>. `html` is ALWAYS the output of escHtml(), so it
+ * contains entities (&amp; &lt; &quot;) as literal text. Substituting straight
+ * into it meant a search for "amp" / "quot" / "lt" landed inside an entity and
+ * produced `&<mark>amp</mark>;`, which renders as broken text. Split on
+ * entities and only substitute in the segments between them.
+ */
 function highlight(html, query) {
   if (!query) return html;
   const re = new RegExp(`(${query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
-  return html.replace(re, '<mark>$1</mark>');
+  return String(html)
+    .split(/(&[a-zA-Z]+;|&#\d+;)/g)          // capture → odd indices are entities
+    .map((seg, i) => (i % 2 ? seg : seg.replace(re, '<mark>$1</mark>')))
+    .join('');
 }
 
 const copyText = (t) => navigator.clipboard.writeText(t || '').catch(() => {});
@@ -219,6 +256,21 @@ async function activeViewType() {
   } catch {
     return null;
   }
+}
+
+/**
+ * The view type the panel should inspect for ctx.model.
+ *
+ * ⚠️ activeViewType() reads the PAGE. That only describes ctx.model while the
+ * panel is following the page. Once the user pins a model (Map click, see
+ * setPinned) the kanban or list on screen belongs to a different model, and
+ * asking for that type on the pinned model resolves nothing — which is how
+ * "Could not resolve a kanban view for this model" appeared on models that were
+ * never on screen. When pinned, inspect the form view, which every model has.
+ */
+async function currentViewType() {
+  if (pinnedModel) return 'form';
+  return (await activeViewType()) || 'form';
 }
 
 async function callKw(model, method, args = [], kwargs = {}) {
@@ -335,25 +387,108 @@ async function ensureOdoo() {
   }
 }
 
-/** module → 'core' | 'oca' | 'custom'. ir.module.module is group_system-gated;
- *  falls back to the static list above when unreadable. */
+/**
+ * author/website/licence → 'core' | 'oca' | 'custom' | 'unknown'.
+ *
+ * 2.8.1 ended this chain with a bare `return 'custom'`, so ANY module whose
+ * author string was not literally "Odoo S.A." was declared custom — including
+ * every Odoo Enterprise addon that ships without an `author` key in its
+ * manifest (sale_subscription, most of the Enterprise tree). Absence of
+ * evidence is not evidence of custom: with nothing to go on we now say
+ * 'unknown' and the badge says so.
+ *
+ * Order matters:
+ *   1. OCA first — its modules routinely co-credit Odoo S.A. for the port.
+ *   2. Odoo S.A. as a WHOLE comma-separated token. 2.8.1 anchored the match to
+ *      the entire string to stop `includes('odoo')` swallowing "Odoo Partner
+ *      Ltd"; splitting on commas keeps that protection while accepting the
+ *      common "Odoo S.A., Someone Else" co-credit.
+ *   3. A named third party wins over any licence signal — Odoo explicitly tells
+ *      App Store authors they may publish OEEL-1/OPL-1 extensions, so a licence
+ *      must never override a real author.
+ *   4. Only with NO author at all do we fall back to weak signals: an odoo.com
+ *      website, or OEEL-1 (Odoo Enterprise Edition License v1.0, the licence on
+ *      the Enterprise tree).
+ */
+const OCA_AUTHOR_RE = /(odoo community association|\(oca\)|^oca$|^oca,)/;
+const ODOO_SA_RE = /^odoo(\s+s\.?\s?a\.?)?$/;      // one token; commas split off first
+const ODOO_PREFIX_RE = /^odoo\b/;
+const ODOO_ENTERPRISE_LICENSES = new Set(['OEEL-1']);
+
+/**
+ * ⚠️ Rule 2 above matched a hardcoded spelling of "Odoo S.A.", and a deployment
+ * whose manifests spell it any other way still had its whole Enterprise tree
+ * labelled custom (sale_subscription on Odoo SaaS, reported twice). Guessing the
+ * spelling is the wrong approach: `base`, `web` and `mail` are Odoo's own on
+ * every deployment there has ever been, so whatever THEY declare as author IS
+ * this server's Odoo author string. Read it, don't guess it.
+ *
+ * Learned per server; a third party would have to claim `base`'s own author
+ * string to inherit 'core' from this, which is not an accident.
+ */
+const ODOO_ANCHOR_MODULES = ['base', 'web', 'mail'];
+let odooAuthorTokens = new Set();
+
+const authorTokens = (author) => String(author || '').toLowerCase()
+  .split(',').map((t) => t.trim()).filter(Boolean);
+
+function classifyModuleAuthor(author, website, license) {
+  const a = String(author || '').toLowerCase().trim();
+  const w = String(website || '').toLowerCase().trim();
+  const lic = String(license || '').trim();
+  const enterprise = ODOO_ENTERPRISE_LICENSES.has(lic);
+
+  if (OCA_AUTHOR_RE.test(a) || w.includes('github.com/oca')) return 'oca';
+
+  const authors = authorTokens(a);
+  if (authors.some((t) => ODOO_SA_RE.test(t) || odooAuthorTokens.has(t))) return 'core';
+  // "Odoo …" plus Odoo's OWN Enterprise licence. Neither alone is enough — an
+  // integrator may be called "Odoo Partner Ltd", and Odoo tells App Store
+  // authors they may ship OEEL-1 modules — but together they are Odoo's.
+  if (enterprise && authors.some((t) => ODOO_PREFIX_RE.test(t))) return 'core';
+  if (authors.length) return 'custom';               // a real third party said so
+
+  if (/^(https?:\/\/)?(www\.)?odoo\.com/.test(w)) return 'core';
+  if (enterprise) return 'core';
+  return 'unknown';                                  // ⚠️ never guess 'custom' here
+}
+
+/** module → 'core' | 'oca' | 'custom' | 'unknown'. ir.module.module is
+ *  group_system-gated; falls back to the static list above when unreadable.
+ *  Every column is read through safeSearchRead, so a version missing one of
+ *  them just drops it instead of erroring. */
 async function loadModuleKinds() {
   if (moduleKind !== null) return moduleKind;
   try {
-    const rows = await searchRead('ir.module.module',
-      [['state', '=', 'installed']], ['name', 'author']);
+    // No `state = 'installed'` filter any more. A module legitimately sits in
+    // 'to upgrade' / 'to install' mid-deploy, and those rows fell out of the
+    // map — where kindOf()'s old `|| 'custom'` then mislabelled them. Reading
+    // every row costs one extra page of a table that is a few thousand rows at
+    // worst, and it is cached per server.
+    const rows = await safeSearchRead('ir.module.module', [],
+      ['name', 'author', 'website', 'license']);
+    if (rows === null) { moduleKind = false; moduleMeta = null; return moduleKind; }
+
+    // Calibrate against this server BEFORE classifying anything.
+    odooAuthorTokens = new Set();
+    const byName = new Map(rows.map((r) => [r.name, r]));
+    for (const m of ODOO_ANCHOR_MODULES) {
+      const a = String(byName.get(m)?.author || '').toLowerCase().trim();
+      if (!a || OCA_AUTHOR_RE.test(a)) continue;      // unauthored, or a forked base
+      for (const t of authorTokens(a)) odooAuthorTokens.add(t);
+    }
+
     const map = new Map();
+    const meta = new Map();
     for (const r of rows) {
-      const a = (r.author || '').toLowerCase();
-      let kind = 'custom';
-      if (a.includes('community association') || a.includes('(oca)')) kind = 'oca';
-      else if (a.includes('odoo s.a') || a.includes('odoo sa') || a === 'odoo' || a.startsWith('odoo,') || a.includes('odoo s.a.')) kind = 'core';
-      else if (a.includes('odoo')) kind = 'core';
-      map.set(r.name, kind);
+      map.set(r.name, classifyModuleAuthor(r.author, r.website, r.license));
+      meta.set(r.name, { author: r.author || '', license: r.license || '' });
     }
     moduleKind = map;
+    moduleMeta = meta;
   } catch {
     moduleKind = false;   // not readable
+    moduleMeta = null;
   }
   return moduleKind;
 }
@@ -361,14 +496,27 @@ async function loadModuleKinds() {
 /**
  * ir.module.module is group_system-gated, so for most non-admin users — i.e. most
  * of this tool's audience — the author map is unavailable and we fall back to a
- * static list of ~50 well-known core modules. That list cannot possibly cover
- * Enterprise, so the old fallback labelled every Enterprise module "custom".
- * A wrong label is worse than no label here: return 'unknown' and say so.
+ * static list of well-known core modules. That list cannot be exhaustive, so a
+ * miss is reported as 'unknown', never as 'custom': a wrong label is worse than
+ * no label, because it hides the exact module the user opened X-Ray to find.
  */
 function kindOf(mod) {
-  if (moduleKind && moduleKind.size) return moduleKind.get(mod) || 'custom';
+  if (moduleKind && moduleKind.size) return moduleKind.get(mod) || 'unknown';
   return CORE_MODULES.has(mod) ? 'core' : 'unknown';
 }
+
+/** What the server actually said about a module — shown in badge tooltips so a
+ *  wrong badge can be diagnosed without opening Settings › Apps. */
+function moduleEvidence(mod) {
+  if (!moduleMeta) return mod;
+  const meta = moduleMeta.get(mod);
+  if (!meta) return `${mod} — no ir.module.module row`;
+  return `${mod} — ${kindOf(mod)} · author: ${meta.author || '(none)'} · licence: ${meta.license || '(none)'}`;
+}
+
+const originTitle = (modules) => String(modules || '')
+  .split(',').map((m) => m.trim()).filter(Boolean)
+  .map(moduleEvidence).join('\n');
 
 const originsVerified = () => !!(moduleKind && moduleKind.size);
 
@@ -389,6 +537,36 @@ function getOriginInfo(modules) {
 }
 
 // ══ TAB: FIELDS ═════════════════════════════════════════════════════════════
+
+/**
+ * Implicit many2many storage names, for when ir.model.fields is not readable
+ * (which is most non-admin users — exactly the people who cannot go and check).
+ *
+ * Odoo's default, unchanged from the old `_sql_names` through fields.py today:
+ *   relation = '%s_%s_rel' % tuple(sorted([model._table, comodel._table]))
+ *   column1  = '%s_id' % model._table
+ *   column2  = '%s_id' % comodel._table
+ *
+ * ⚠️ The pair is SORTED ALPHABETICALLY. Up to 2.8.0 this concatenated in
+ * declaration order, so the guess was wrong whenever the comodel's table sorted
+ * first — e.g. sale.order.line.tax_id is `account_tax_sale_order_line_rel`, not
+ * `sale_order_line_account_tax_rel`. Roughly half of all fields were wrong.
+ *
+ * A self-referential m2m cannot use the implicit name at all (Odoo asserts
+ * tables[0] != tables[1] and the field must declare `relation=`), so return
+ * null rather than print a table that cannot exist.
+ */
+function m2mGuess(model, comodel) {
+  const t1 = modelToTable(model);
+  const t2 = modelToTable(comodel);
+  if (!t1 || !t2 || t1 === t2) return null;
+  return {
+    table: `${[t1, t2].sort().join('_')}_rel`,
+    column1: `${t1}_id`,
+    column2: `${t2}_id`,
+  };
+}
+
 const typeBadge = (t) => ({
   many2one: '<span class="type-badge m2o">M2O</span>',
   one2many: '<span class="type-badge o2m">O2M</span>',
@@ -410,14 +588,21 @@ function extraHtml(f) {
     }
     if (f.required) tags.push('<span class="tag tag-req">required</span>');
   } else if (f.type === 'many2many') {
+    const g = m2mGuess(ctx.model, f.relation);
+    const GUESS_TIP = 'Odoo naming convention (tables sorted alphabetically). '
+      + 'The stored name needs Settings › Technical to read, and a field that '
+      + 'declares relation= explicitly will differ.';
+
     if (f.relation_table) {
       tags.push(`<span class="tag tag-tbl" title="join table">⊕ ${escHtml(f.relation_table)}</span>`);
-    } else {
-      const guess = `${modelToTable(ctx.model)}_${modelToTable(f.relation)}_rel`;
-      tags.push(`<span class="tag tag-tbl tag-auto" title="naming-convention guess — exact name needs Technical access">⊕ ~${escHtml(guess)}</span>`);
+    } else if (g) {
+      tags.push(`<span class="tag tag-tbl tag-auto" title="${escHtml(GUESS_TIP)}">⊕ ~${escHtml(g.table)}</span>`);
     }
+
     if (f.column1 && f.column2) {
       tags.push(`<span class="tag tag-col" title="FK columns">${escHtml(f.column1)} / ${escHtml(f.column2)}</span>`);
+    } else if (g) {
+      tags.push(`<span class="tag tag-col tag-auto" title="${escHtml(GUESS_TIP)}">~${escHtml(g.column1)} / ${escHtml(g.column2)}</span>`);
     }
   }
   return tags.join('');
@@ -462,7 +647,7 @@ function renderFields() {
       <td class="col-widget">${widgetHtml(f.name)}</td>
       <td class="col-extra">${extraHtml(f)}</td>
       <td class="col-origin">
-        <span class="badge ${origin.cls}" title="${escHtml(f.modules || '')}">${escHtml(origin.label)}</span>
+        <span class="badge ${origin.cls}" title="${escHtml(originTitle(f.modules))}">${escHtml(origin.label)}</span>
       </td>`;
     elBody.appendChild(tr);
   }
@@ -484,11 +669,35 @@ function renderFields() {
   elTableWrap.classList.remove('hidden');
 }
 
+/**
+ * Empty / error state for ONE pane.
+ *
+ * ⚠️ Up to 2.8.0 every caller went through showFieldsEmpty(), including
+ * ensureTabLoaded()'s "this origin is not an Odoo server" branch — which runs
+ * for whichever tab is open. On Access, Views, Triggers or Map the explanation
+ * was therefore written into the HIDDEN Fields pane and the user was left
+ * staring at a blank tab with no reason given.
+ */
+const PANE_EMPTY = {
+  fields:   () => ({ box: elFieldsEmpty, msg: elFieldsMsg,  wraps: [elTableWrap, elStatsBar] }),
+  map:      () => ({ box: elMapEmpty,    msg: elMapMsg,     wraps: [elMapWrap] }),
+  views:    () => ({ box: elViewsEmpty,  msg: elViewsMsg,   wraps: [elViewsList, elViewsStats] }),
+  access:   () => ({ box: elAccessEmpty, msg: elAccessMsg,  wraps: [elAccessWrap, elAccessEff] }),
+  triggers: () => ({ box: elTrigEmpty,   msg: elTrigMsg,    wraps: [elTrigWrap] }),
+  trace:    () => ({ box: elTraceEmpty,  msg: elTraceMsg,   wraps: [elTraceWrap, elTraceStats] }),
+  rpc:      () => ({ box: elRpcEmpty,    msg: $('rpc-empty-msg'), wraps: [elRpcWrap, elRpcStats] }),
+};
+
+function showPaneEmpty(tab, html) {
+  const pane = (PANE_EMPTY[tab] || PANE_EMPTY.fields)();
+  if (!pane.box || !pane.msg) return;
+  pane.wraps.forEach((w) => w && w.classList.add('hidden'));
+  pane.msg.innerHTML = html;
+  pane.box.classList.remove('hidden');
+}
+
 function showFieldsEmpty(msg) {
-  elFieldsMsg.innerHTML = msg;
-  elFieldsEmpty.classList.remove('hidden');
-  elTableWrap.classList.add('hidden');
-  elStatsBar.classList.add('hidden');
+  showPaneEmpty('fields', msg);
 }
 
 // fields_get() only returns keys backed by Field.get_description(); relation_table /
@@ -520,16 +729,30 @@ async function fetchFieldExtras(model) {
 // declared before three modules patched it.
 let archWidgets = null;        // Map<field_name, string[]> | null (not fetched / unavailable)
 let archWidgetsModel = null;   // model the map belongs to
+let archWidgetsType = null;    // view type the map was read from (form/list/kanban/…)
 
-async function fetchFormArch() {
+/**
+ * Combined arch of `viewType` for the current model.
+ *
+ * ⚠️ Up to 2.8.0 this was hardcoded to 'form', while the Views tab had already
+ * been made view-type aware. Open a list or a kanban and every single row read
+ * "not on form" — technically true, useless in practice. The type now comes
+ * from the page DOM (activeViewType), same source the Views tab uses.
+ *
+ * ctx.viewId is only ever a FORM view id (that is all rpc_interceptor tracks),
+ * so it is passed only when the type actually is form; for anything else the
+ * server resolves its own default.
+ */
+async function fetchArch(viewType = 'form') {
+  const vid = viewType === 'form' ? (ctx.viewId || false) : false;
   try {                                     // v16+
-    const r = await callKw(ctx.model, 'get_views', [[[ctx.viewId || false, 'form']]], { options: {} });
-    const f = r?.views?.form;
-    if (f?.arch) return f.arch;
+    const r = await callKw(ctx.model, 'get_views', [[[vid, viewType]]], { options: {} });
+    const v = r?.views?.[viewType];
+    if (v?.arch) return v.arch;
   } catch { /* fall through */ }
   try {                                     // v14–v16
-    const kw = { view_type: 'form' };
-    if (ctx.viewId) kw.view_id = ctx.viewId;
+    const kw = { view_type: viewType };
+    if (vid) kw.view_id = vid;
     const r = await callKw(ctx.model, 'fields_view_get', [], kw);
     if (r?.arch) return r.arch;
   } catch { /* ignore */ }
@@ -564,26 +787,37 @@ function widgetsFromArch(arch) {
   return map;
 }
 
-/** Populate archWidgets for the current model. Never throws — the column just
- *  degrades to "—" if the view can't be read. */
+/** Populate archWidgets for the current model + the view type on screen.
+ *  Never throws — the column just degrades to "—" if the view can't be read. */
 async function ensureArchWidgets() {
-  if (archWidgets && archWidgetsModel === ctx.model) return archWidgets;
+  const viewType = await currentViewType();
+  widgetsStale = false;                     // whatever we do below uses the live type
+  if (archWidgets && archWidgetsModel === ctx.model && archWidgetsType === viewType) {
+    return archWidgets;
+  }
   archWidgetsModel = ctx.model;
+  archWidgetsType = viewType;
+  // A view switch (or a model change) can land while the arch is in flight.
+  // Both assignments below are therefore conditional: an older call must never
+  // overwrite the state a newer one already claimed.
+  const stillOurs = () => archWidgetsModel === ctx.model && archWidgetsType === viewType;
   try {
-    const arch = await fetchFormArch();
+    const arch = await fetchArch(viewType);
+    if (!stillOurs()) return archWidgets;
     archWidgets = arch ? widgetsFromArch(arch) : null;
   } catch {
-    archWidgets = null;
+    if (stillOurs()) archWidgets = null;
   }
   return archWidgets;
 }
 
 /** Cell content for the Widget column. */
 function widgetHtml(fieldName) {
-  if (!archWidgets) return '<span class="wdg-na" title="form view not readable">—</span>';
+  const vt = archWidgetsType || 'form';
+  if (!archWidgets) return `<span class="wdg-na" title="${escHtml(vt)} view not readable">—</span>`;
   const w = archWidgets.get(fieldName);
   if (!w) {
-    return '<span class="wdg-absent" title="this field is not on the form view">not on form</span>';
+    return `<span class="wdg-absent" title="this field is not on the rendered ${escHtml(vt)} view">not on ${escHtml(vt)}</span>`;
   }
   if (!w.length) {
     return '<span class="wdg-default" title="no widget= attribute — rendered by the default component for this field type">default</span>';
@@ -641,15 +875,25 @@ function exportCSV() {
   const rows = allFields.filter((f) => activeTypes.has(f.type)
     && (!q || `${f.name} ${f.string || ''} ${f.relation || ''}`.toLowerCase().includes(q)));
 
+  const vt = archWidgetsType || 'form';
   const head = ['field_name', 'label', 'type', 'comodel', 'db_table', 'relation_table',
-    'column1', 'column2', 'relation_field', 'widget', 'on_form',
+    'column1', 'column2', 'm2m_names_source', 'relation_field',
+    'widget', 'view_type', 'on_view',
     'required', 'readonly', 'store', 'modules'];
   const body = rows.map((f) => {
     const w = archWidgets ? archWidgets.get(f.name) : undefined;
+    // Fall back to the naming convention when ir.model.fields was unreadable,
+    // but SAY SO in its own column — a guessed table silently mixed in with
+    // read ones is worse than no value at all.
+    const g = f.type === 'many2many' ? m2mGuess(ctx.model, f.relation) : null;
+    const exact = !!(f.relation_table || (f.column1 && f.column2));
+    const src = f.type !== 'many2many' ? '' : exact ? 'ir.model.fields' : (g ? 'convention' : 'unknown');
     return [
       f.name, f.string || '', f.type, f.relation || '', modelToTable(f.relation),
-      f.relation_table || '', f.column1 || '', f.column2 || '', f.relation_field || '',
-      w && w.length ? w.join(' ') : '', w ? 1 : 0,
+      f.relation_table || (g ? g.table : ''),
+      f.column1 || (g ? g.column1 : ''), f.column2 || (g ? g.column2 : ''),
+      src, f.relation_field || '',
+      w && w.length ? w.join(' ') : '', vt, w ? 1 : 0,
       f.required ? 1 : 0, f.readonly ? 1 : 0, f.store ? 1 : 0, f.modules || '',
     ];
   });
@@ -683,21 +927,50 @@ async function resolveViewGroupsField() {
   return viewGroupsField;
 }
 
-/** Resolve the view of `viewType` actually rendered. Prefer the id captured live
- *  from the page's get_views RPC (form only — that's all the interceptor tracks);
- *  else let the server resolve the default for that type. */
+/**
+ * Resolve the view of `viewType` for ctx.model → {id, err}.
+ *
+ * Prefer the id captured live from the page's own get_views RPC (form only —
+ * that is all the interceptor tracks); else ask the server.
+ *
+ * ⚠️ 2.8.1 returned a bare null and threw away WHY, so every failure surfaced as
+ * "Could not resolve a <type> view for this model. / ir.ui.view read access is
+ * required", which was usually the wrong diagnosis. get_views legitimately
+ * refuses for reasons unrelated to access: it raises `No default view of type
+ * 'kanban' for model X` when the model has no such view (kanban has no default
+ * generator, unlike form/list/search), and it returns id = False when Odoo built
+ * the arch on the fly instead of reading an ir.ui.view row. So: keep the
+ * server's own message, and before giving up ask ir.ui.view the same question
+ * Odoo asks itself — (model, type, mode = primary), lowest priority wins
+ * (matching rule unchanged 14 → 19, see the "View records" reference).
+ */
 async function resolveViewId(viewType = 'form') {
-  if (viewType === 'form' && ctx.viewId) return ctx.viewId;
+  if (viewType === 'form' && ctx.viewId) return { id: ctx.viewId, err: null };
+
+  let err = null;
   try {                                     // v17+
     const r = await callKw(ctx.model, 'get_views', [[[false, viewType]]], { options: {} });
-    return r?.views?.[viewType]?.id || null;
-  } catch { /* fall through */ }
+    const v = r?.views?.[viewType];
+    if (v?.id) return { id: v.id, err: null };
+    if (v) {
+      err = `Odoo generated a default ${viewType} view for ${ctx.model} — there is no ir.ui.view record behind it.`;
+    }
+  } catch (e) { err = e?.message || String(e); }
+
   try {                                     // v14–v16
     const r = await callKw(ctx.model, 'fields_view_get', [], { view_type: viewType });
-    return r?.view_id || null;
-  } catch {
-    return null;
-  }
+    if (r?.view_id) return { id: r.view_id, err: null };
+  } catch { /* not this version, or the same failure — keep the first reason */ }
+
+  try {
+    const rows = await searchRead('ir.ui.view',
+      [['model', '=', ctx.model], ['type', '=', viewType], ['mode', '=', 'primary']],
+      ['id'], { order: 'priority,name,id', limit: 1 });
+    if (rows?.length) return { id: rows[0].id, err: null };
+    if (!err) err = `${ctx.model} has no ${viewType} view.`;
+  } catch (e) { if (!err) err = e?.message || String(e); }
+
+  return { id: null, err };
 }
 
 /** Direct children of an inheriting arch → what it actually targets. */
@@ -721,6 +994,12 @@ function archTargets(arch) {
 }
 
 async function loadViews() {
+  // A view switch can land while a load is in flight (the page navigates faster
+  // than the RPCs return). Coalesce instead of racing: the second request is
+  // remembered and re-run once, so the tab always settles on the type that is
+  // actually on screen.
+  if (viewsLoading) { viewsReloadPending = true; return; }
+  viewsLoading = true;
   hideAlert();
   setLoading(true, 'Resolving view inheritance…');
   elViewsList.classList.add('hidden');
@@ -728,14 +1007,28 @@ async function loadViews() {
   elViewsEmpty.classList.add('hidden');
 
   try {
-    viewsViewType = (await activeViewType()) || 'form';
+    viewsViewType = await currentViewType();
 
     const gf = await resolveViewGroupsField();
     const VIEW_FIELDS = gf ? [...VIEW_FIELDS_BASE, gf] : VIEW_FIELDS_BASE;
     const gids = (v) => (gf ? (v[gf] || []) : []);   // normalise → always .groups_id
 
-    const vid = await resolveViewId(viewsViewType);
-    if (!vid) throw new Error(`Could not resolve a ${viewsViewType} view for this model.`);
+    let { id: vid, err: vidErr } = await resolveViewId(viewsViewType);
+
+    // Not every model has a view of the type on screen, and the type on screen
+    // is not always this model's (embedded views, a stale detection). Dead-
+    // ending there was needlessly harsh: fall back to the form view — which
+    // every model has — and say what happened instead of showing nothing.
+    if (!vid && viewsViewType !== 'form') {
+      const alt = await resolveViewId('form');
+      if (alt.id) {
+        showAlert(`${vidErr || `No ${viewsViewType} view for ${ctx.model}.`} Showing the form view.`, 'info');
+        viewsViewType = 'form';
+        vid = alt.id;
+        vidErr = null;
+      }
+    }
+    if (!vid) throw new Error(vidErr || `Could not resolve a ${viewsViewType} view for this model.`);
 
     // 1. chain up through inherit_id (primary ancestors, applied root-first)
     const chain = [];
@@ -746,19 +1039,30 @@ async function loadViews() {
       cur = pid ? (await callKw('ir.ui.view', 'read', [[pid], VIEW_FIELDS]))[0] : null;
     }
 
-    // 2. all extension descendants — mirrors ir_ui_view.py::_get_inheriting_views
-    //    (mode='extension', ORDER BY priority, id). We descend purely by inherit_id:
-    //    ir.ui.view.model is NOT required and inheriting views routinely leave it
-    //    blank (or set to a mixin model), so a ['model','=',ctx.model] clause here
-    //    silently dropped real inherited views. inherit_id already guarantees the
-    //    row belongs to this view tree, so no model filter is needed.
+    // 2. descendants. Odoo composes a view from its children with
+    //    mode = 'extension' only (view_records reference: "the current view's
+    //    children with mode extension are looked up, and their inheritance specs
+    //    are applied"). A child with mode = 'primary' is a SEPARATE view that
+    //    merely uses this one as its template — its own action opens it.
+    //
+    //    ⚠️ Up to 2.8.4 those primary children were filtered out in the SQL and
+    //    never mentioned, so the tab silently listed fewer views than Odoo's own
+    //    "Inherited Views" tab (which shows inherit_children_ids, both modes) and
+    //    it looked like rows were missing. They are now fetched and shown, marked
+    //    as not applied here — that "why is my inherited view not showing up?"
+    //    answer is exactly what this tab exists for. They are NOT descended into:
+    //    their extensions apply to them, not to what is on screen.
+    //
+    //    We descend purely by inherit_id: ir.ui.view.model is NOT required and
+    //    inheriting views routinely leave it blank (or set to a mixin model), so a
+    //    ['model','=',ctx.model] clause here silently dropped real inherited views.
     const byParent = new Map();
     const seen = new Set(chain.map((v) => v.id));
     let frontier = chain.map((v) => v.id);
 
     while (frontier.length) {
       const rows = await searchRead('ir.ui.view',
-        [['inherit_id', 'in', frontier], ['mode', '=', 'extension']],
+        [['inherit_id', 'in', frontier]],
         VIEW_FIELDS,
         { order: 'priority,id', context: { active_test: false } });
       frontier = [];
@@ -768,7 +1072,7 @@ async function loadViews() {
         const pid = r.inherit_id[0];
         if (!byParent.has(pid)) byParent.set(pid, []);
         byParent.get(pid).push(r);
-        frontier.push(r.id);
+        if (r.mode === 'extension') frontier.push(r.id);   // primary children are leaves here
       }
     }
 
@@ -776,12 +1080,14 @@ async function loadViews() {
     const ordered = [];
     const walk = (id, depth) => {
       for (const child of (byParent.get(id) || [])) {
-        ordered.push({ ...child, depth });
+        // depth 0 is reserved for the resolved chain; a primary child is not part
+        // of the composition, so it hangs off its parent like an extension does.
+        ordered.push({ ...child, depth, detached: child.mode !== 'extension' });
         walk(child.id, depth + 1);
       }
     };
     for (const p of chain) {
-      ordered.push({ ...p, depth: 0 });
+      ordered.push({ ...p, depth: 0, detached: false });
       walk(p.id, 1);
     }
 
@@ -804,17 +1110,23 @@ async function loadViews() {
       groups_id: gids(v),
       module: imd[v.id]?.module || null,
       xmlid: imd[v.id] ? `${imd[v.id].module}.${imd[v.id].name}` : null,
-      targets: v.mode === 'extension' ? archTargets(v.arch) : [],
+      // A primary child carries inheritance specs too — they are applied to the
+      // parent to build ITS arch — so its targets are worth showing. archTargets
+      // returns [] for a root arch (no position=/xpath nodes), so this is safe.
+      targets: v.inherit_id ? archTargets(v.arch) : [],
       isCurrent: v.id === vid,
     }));
 
     renderViews();
   } catch (err) {
     viewsData = null;
-    elViewsMsg.innerHTML = `⚠️ ${escHtml(err.message)}<br /><small>ir.ui.view read access is required (Settings › Technical).</small>`;
+    elViewsMsg.innerHTML = `⚠️ ${escHtml(err.message)}`
+      + `<br /><small>Either this model has no view of that type, or ir.ui.view is not readable for you (Settings › Technical).</small>`;
     elViewsEmpty.classList.remove('hidden');
   } finally {
+    viewsLoading = false;
     setLoading(false);
+    if (viewsReloadPending) { viewsReloadPending = false; loadViews(); }
   }
 }
 
@@ -823,17 +1135,22 @@ function renderViews() {
   const q = elViewSearch.value.trim().toLowerCase();
   const showInactive = elShowInactive.checked;
 
-  const rows = viewsData.filter((v) => {
-    if (!v.active && !showInactive) return false;
-    if (!q) return true;
-    return `${v.name} ${v.xmlid || ''} ${v.module || ''} ${v.arch || ''}`.toLowerCase().includes(q);
-  });
+  const matchesQ = (v) => !q
+    || `${v.name} ${v.xmlid || ''} ${v.module || ''} ${v.arch || ''}`.toLowerCase().includes(q);
+
+  // Count what the inactive toggle is hiding, so the tab never silently shows
+  // fewer views than Odoo's own "Inherited Views" list without saying why.
+  const hiddenInactive = showInactive ? 0
+    : viewsData.filter((v) => !v.active && matchesQ(v)).length;
+
+  const rows = viewsData.filter((v) => (v.active || showInactive) && matchesQ(v));
 
   if (!rows.length) {
     elViewsList.classList.add('hidden');
     elViewsStats.classList.add('hidden');
     elViewsMsg.innerHTML = q
-      ? `No view in this form touches <code>${escHtml(q)}</code>.`
+      ? `No view in this ${escHtml(viewsViewType)} touches <code>${escHtml(q)}</code>.`
+        + (hiddenInactive ? `<br /><small>${hiddenInactive} inactive view(s) match — tick “inactive” to include them.</small>` : '')
       : 'No views found.';
     elViewsEmpty.classList.remove('hidden');
     return;
@@ -844,8 +1161,8 @@ function renderViews() {
 
   let sepDone = false;
   rows.forEach((v, i) => {
-    // Divider between the base/current view(s) and the inherited layers.
-    if (!sepDone && v.mode === 'extension') {
+    // Divider between the base/current view(s) and everything hanging off them.
+    if (!sepDone && v.depth > 0) {
       const sep = document.createElement('div');
       sep.className = 'vseparator';
       sep.innerHTML = '<span>↳ inherited views</span>';
@@ -860,12 +1177,20 @@ function renderViews() {
     const targets = (q ? v.targets.filter((t) => `${t.sel} ${t.pos}`.toLowerCase().includes(q)) : v.targets);
     const shown = targets.slice(0, 6);
 
-    const isPrimary = v.mode === 'primary';
-    const roleGlyph = isPrimary ? '◆' : '↳';
-    const roleTitle = isPrimary ? 'Base view (primary)' : 'Inherited view (extension)';
+    // Three roles, not two: the base view of the composition, the extensions
+    // that build on it, and primary children — separate views that inherit this
+    // one as a template and are NOT applied to what is on screen.
+    const isBase = v.depth === 0;
+    const isDetached = !!v.detached;
+    const roleGlyph = isBase ? '◆' : isDetached ? '⤳' : '↳';
+    const roleTitle = isBase ? 'Base view (primary)'
+      : isDetached ? 'Primary child — a separate view built from this one, not applied here'
+      : 'Inherited view (extension)';
 
     const div = document.createElement('div');
-    div.className = `vrow${v.isCurrent ? ' is-current' : ''}${isPrimary ? ' is-primary' : ' is-ext'}${v.active ? '' : ' is-inactive'}${q ? ' is-hit' : ''}`;
+    div.className = `vrow${v.isCurrent ? ' is-current' : ''}`
+      + `${isBase ? ' is-primary' : ' is-ext'}${isDetached ? ' is-detached' : ''}`
+      + `${v.active ? '' : ' is-inactive'}${q ? ' is-hit' : ''}`;
     div.style.paddingLeft = `calc(0.6rem + ${v.depth * 0.75}rem)`;
     div.innerHTML = `
       <div class="vrow-head">
@@ -881,7 +1206,11 @@ function renderViews() {
           : `<span class="vmod">no external ID</span>`} <span style="opacity:.6">· id ${v.id}</span>
       </div>
       <div class="vmeta">
-        <span class="vtag ${isPrimary ? 'vtag-primary' : 'vtag-ext'}">${isPrimary ? 'base view' : 'inherited'}</span>
+        ${isBase
+          ? '<span class="vtag vtag-primary">base view</span>'
+          : isDetached
+            ? '<span class="vtag vtag-detached" title="mode=primary: Odoo builds a separate view from this one and does NOT apply it to the view on screen. Its own action opens it.">primary · not applied here</span>'
+            : '<span class="vtag vtag-ext">inherited</span>'}
         <span class="vtag">prio ${v.priority}</span>
         ${!v.active ? '<span class="vtag vtag-off">active=False</span>' : ''}
         ${groups.length ? `<span class="vtag vtag-groups" title="applies only to these groups">🔒 ${escHtml(groups.join(', '))}</span>` : ''}
@@ -894,7 +1223,12 @@ function renderViews() {
     elViewsList.appendChild(div);
   });
 
-  elViewsCount.textContent = `${rows.length} view${rows.length !== 1 ? 's' : ''} compose this ${escHtml(viewsViewType)} view`;
+  const applied = rows.filter((v) => !v.detached).length;
+  const detached = rows.length - applied;
+  elViewsCount.textContent =
+    `${applied} view${applied !== 1 ? 's' : ''} compose this ${viewsViewType} view`
+    + (detached ? ` · ${detached} primary (not applied)` : '')
+    + (hiddenInactive ? ` · ${hiddenInactive} inactive hidden` : '');
   elViewsStats.classList.remove('hidden');
   elViewsList.classList.remove('hidden');
 }
@@ -1285,17 +1619,44 @@ function highlightErd(target) {
 
 function updateMapBack() { elMapBack.disabled = !modelHistory.length; }
 
+/**
+ * PIN — hold the panel on a model the user chose, instead of the one the page
+ * is showing.
+ *
+ * ⚠️ Up to 2.8.0, clicking through the ER map re-pointed ctx… until the next
+ * STRONG rpc from the page (a chatter web_read, a form reload, an autosave)
+ * fired ODOO_MODEL_UPDATED and threw the panel back to the page's own model,
+ * wiping modelHistory on the way. Exploring the graph was interrupted by
+ * ambient page activity, which looked like a random bug. Map navigation now
+ * pins; going back to the root, or the pin button in the header, releases it.
+ */
+function setPinned(on) {
+  pinnedModel = !!on;
+  btnUnpin.classList.toggle('hidden', !pinnedModel);
+  elModel.classList.toggle('is-pinned', pinnedModel);
+}
+
 /** Re-point the whole panel at a linked model (does NOT navigate the browser). */
 function navigateModel(target) {
   if (!MODEL_RE.test(target) || target === ctx.model) return;
   modelHistory.push(ctx.model);
+  setPinned(true);
   onModel(target, ctx.origin, null, ctx.tabId);   // stays on the Map tab
 }
 
 function mapBack() {
   const prev = modelHistory.pop();
   updateMapBack();
+  if (!modelHistory.length) setPinned(false);     // back at the page's own model
   if (prev) onModel(prev, ctx.origin, null, ctx.tabId);
+}
+
+/** Release the pin and re-sync with whatever the page is showing now. */
+function unpinAndFollowPage() {
+  setPinned(false);
+  modelHistory = [];
+  updateMapBack();
+  route();
 }
 
 // ══ TAB: TRIGGERS / SIDE-EFFECTS ════════════════════════════════════════════
@@ -1572,7 +1933,358 @@ function pushRpcControl() {
 function toggleRpcRecord() { rpcRecording = !rpcRecording; pushRpcControl(); renderRpc(); }
 function clearRpc() { rpcLog = []; renderRpc(); }
 
+// ══ TAB: TRACE (JS module loader) ════════════════════════════════════════════
+// Reads Odoo's client module loader (window.odoo.loader) via the MAIN-world
+// script — the actual JS load order, dependency graph, and any modules that
+// failed or never started. Read-only. The data doesn't require a detected
+// model; when one is present it only pins that addon's group to the top at
+// render time (see curAddon in renderTrace), never filters.
+async function loadTrace() {
+  const tabId = ctx.tabId || tabCtx.tabId;
+  if (!tabId) { showTraceEmpty('Open the panel from the Odoo tab first (click the toolbar icon there).'); return; }
+  elTraceEmpty.classList.add('hidden');
+  setLoading(true, 'Reading the JS module loader…');
+  try {
+    const resp = await chrome.tabs.sendMessage(tabId, { type: 'ODOO_TRACE_COLLECT', origin: ctx.origin });
+    traceData = resp && resp.ok ? resp.trace : null;
+    if (!traceData || !traceData.ok) {
+      showTraceEmpty((traceData && traceData.reason)
+        ? escHtml(traceData.reason)
+        : ((resp && resp.error) ? escHtml(resp.error) : 'Could not read the module loader.'));
+      traceData = null;
+      return;
+    }
+    // Best-effort: pull real module origins (author-based core/OCA/custom) when
+    // this is a live Odoo session we can read. On a foreign page or logged out,
+    // classification silently falls back to the static CORE_JS_ADDONS list.
+    try { if (ctx.origin && await ensureOdoo()) await loadModuleKinds(); } catch { /* offline → static fallback */ }
+    renderTrace();
+  } catch {
+    showTraceEmpty('The page is not reachable — reload the Odoo tab and try again.');
+    traceData = null;
+  } finally {
+    setLoading(false);
+  }
+}
+
+function showTraceEmpty(html) {
+  elTraceStats.classList.add('hidden');
+  elTraceWrap.classList.add('hidden');
+  elTraceMsg.innerHTML = html;
+  elTraceEmpty.classList.remove('hidden');
+}
+
+// ── Module → owning addon ─────────────────────────────────────────────────
+// The single lever that turns the 2–3k-entry loader dump into "your code vs
+// framework". v16+ OWL names are "@addon/path"; legacy AMD names are
+// "addon.thing". Either way the first segment is the addon that shipped the JS.
+function jsAddon(name) {
+  if (!name) return '';
+  const n = name[0] === '@' ? name.slice(1) : name;
+  return n.split(/[/.]/, 1)[0] || n;
+}
+
+// model "sale.order" → likely owning addon "sale". Heuristic only (res.*/ir.*
+// map to base, not a same-named addon), so it PINS the group, never filters.
+function modelAddon(model) {
+  const a = model ? model.split('.')[0] : '';
+  return (a === 'res' || a === 'ir') ? '' : a;
+}
+
+// Framework addons that flood the loader but aren't in the ~50-name Python
+// CORE_MODULES list. Keeps the default "hide core" view working even when
+// ir.module.module is unreadable (non-admin). Not exhaustive by design: when a
+// live session can read module authors, kindOf() overrides this with the truth.
+const CORE_JS_ADDONS = new Set([
+  ...CORE_MODULES,
+  'http_routing', 'barcodes', 'iap', 'phone_validation', 'google_account',
+  'google_gmail', 'google_calendar', 'microsoft_account', 'resource', 'analytic',
+  'web_enterprise', 'web_gantt', 'web_grid', 'web_cohort', 'web_map',
+  'web_hierarchy', 'web_studio', 'spreadsheet', 'spreadsheet_edition',
+  'spreadsheet_dashboard', 'account_edi', 'pos_restaurant', 'website_slides',
+  'survey', 'event', 'fleet', 'lunch', 'stock_barcode', 'quality',
+]);
+
+// npm-scope pseudo-addons: jsAddon('@odoo/owl') → 'odoo', but there is no
+// ir.module.module row named 'odoo', so a live kindOf() would read it as
+// 'custom' (get() miss → default) and bury the framework in "app code". Must be
+// checked BEFORE kindOf so that confident-but-wrong live result can't win.
+// Covers @odoo/owl and @odoo/hoot* (debug/test builds); extend if Odoo ships
+// further @odoo/*-scoped packages.
+const NON_ADDON_SCOPES = new Set(['odoo']);
+
+// coarse origin of a JS addon: 'core' folds away by default; anything else
+// (custom / oca / unknown) is treated as "app code" worth seeing.
+function addonKind(addon) {
+  if (NON_ADDON_SCOPES.has(addon)) return 'core'; // @odoo/owl, @odoo/hoot*, …
+  const k = kindOf(addon);                       // exact when ir.module.module read
+  if (k !== 'unknown') return k;                 // core | oca | custom
+  return CORE_JS_ADDONS.has(addon) ? 'core' : 'unknown';
+}
+
+// A module in `factories` but not in `modules` is only a PROBLEM if it was
+// job-queued (jobs → deps unmet, "pending") or its factory threw ("failed").
+// Plain never-started modules are lazy (define(...,lazy=true) never calls
+// addJob — see module_loader.js) and are perfectly normal, so they are NOT
+// issues. The old filter flagged every lazy module; this fixes that.
+const isTraceIssue = (m) => !!(m.failed || m.pending);
+
+// ── JS patch detection ──────────────────────────────────────────────────────
+// A module that applies patch() imports it from @web/core/utils/patch — a name
+// that is stable across v15–19 (verified against Odoo docs). So any module whose
+// loader deps include it is a patch. Its OTHER deps are what it patches/imports;
+// we drop a few framework utilities a patch commonly pulls in that are never the
+// target, and surface the rest as target hints. Best-effort by design: the
+// loader records imports, not which object patch() mutated — the full dep list
+// is always in the row's expander. On v14–16 the legacy reader only has deps for
+// still-pending modules, so patch detection there is partial (documented).
+const PATCH_UTIL = '@web/core/utils/patch';
+const PATCH_NOISE = new Set([PATCH_UTIL, '@web/core/registry', '@odoo/owl',
+  '@web/core/l10n/translation', '@web/core/utils/hooks']);
+const isPatchModule = (deps) => Array.isArray(deps) && deps.includes(PATCH_UTIL);
+const patchTargetsOf = (deps) => (Array.isArray(deps) ? deps : []).filter((d) => !PATCH_NOISE.has(d));
+
+/** one module row (state glyph, deps/dependents, click-to-expand deps) */
+function traceRow(m, q) {
+  const state = m.failed ? 'failed'
+    : m.pending ? 'pending'
+    : m.started ? 'started'
+    : 'unstarted';
+  const glyph = { started: '◆', failed: '✗', pending: '…', unstarted: '○' }[state];
+  const div = document.createElement('div');
+  div.className = `trow trow-${state}`;
+  div.innerHTML = `
+    <div class="trow-head">
+      <span class="tseq">${m.order == null ? '–' : m.order + 1}</span>
+      <span class="trole" title="${state === 'unstarted' ? 'lazy (loads on demand)' : state}">${glyph}</span>
+      <span class="tname" title="${escHtml(m.name)}">${highlight(escHtml(m.name), q)}</span>
+      ${copyBtn(m.name, 'Copy module name')}
+    </div>
+    <div class="tmeta">
+      <span class="ttag" title="modules this one imports">deps ${m.deps.length}</span>
+      <span class="ttag" title="modules that import this one">used by ${m.dependents}</span>
+      ${m.isPatch ? `<span class="ttag ttag-patch" title="applies patch() — imports ${escHtml(PATCH_UTIL)}">patch${m.patchTargets && m.patchTargets.length ? ' → ' + escHtml(m.patchTargets.slice(0, 2).join(', ')) + (m.patchTargets.length > 2 ? ` +${m.patchTargets.length - 2}` : '') : ''}</span>` : ''}
+      ${m.failed ? '<span class="ttag ttag-bad">failed</span>' : ''}
+      ${m.pending ? '<span class="ttag ttag-warn">stuck (deps unmet)</span>' : ''}
+    </div>`;
+  if (m.deps.length) {
+    const head = div.querySelector('.trow-head');
+    head.style.cursor = 'pointer';
+    head.title = 'Show dependencies';
+    head.addEventListener('click', (e) => {
+      if (e.target.closest('.copy-btn')) return;
+      let d = div.querySelector('.tdeps');
+      if (d) { d.remove(); return; }
+      d = document.createElement('div');
+      d.className = 'tdeps';
+      d.innerHTML = m.deps.map((x) => `<code>${escHtml(x)}</code>`).join('');
+      div.appendChild(d);
+    });
+  }
+  return div;
+}
+
+function renderTrace() {
+  if (!traceData || !traceData.ok) return;
+  const q = (elTraceSearch.value || '').trim().toLowerCase();
+  const issuesOnly = !!(elTraceIssues && elTraceIssues.checked);
+  const showCore   = !!(elTraceShowCore && elTraceShowCore.checked);
+  const patchesOnly = !!(elTracePatches && elTracePatches.checked);
+  const s = traceData.stats || {};
+  const curAddon = modelAddon(ctx.model);
+
+  // classify every module once
+  const mods = traceData.modules.map((m) => ({
+    ...m,
+    addon: jsAddon(m.name),
+    kind: addonKind(jsAddon(m.name)),
+    issue: isTraceIssue(m),
+    isPatch: isPatchModule(m.deps),
+    patchTargets: patchTargetsOf(m.deps),
+  }));
+
+  const matchesQ = (m) => !q || m.name.toLowerCase().includes(q);
+
+  /**
+   * Is this core module folded away right now?
+   *
+   * ⚠️ Up to 2.8.1 the three toggles were evaluated with early returns, so they
+   * did not compose. "patches" hard-coded `kind !== 'core'` and then
+   * `return true`, which made "core" a no-op beside it: ticking core added
+   * nothing to the list, and unticking it removed nothing. "issues only"
+   * returned before the fold for the same reason. Now there is ONE predicate:
+   * the restrictive toggles (issues / patches) narrow the set, and "core" then
+   * applies inside whatever they left.
+   *
+   * Exceptions kept from 2.8.1: never fold a FAILURE (a core module that broke
+   * is the thing you opened Trace for), and never fold the addon that owns the
+   * inspected model — on Enterprise that addon is often core itself (sale, …).
+   * The "never fold a patch" exception now applies only to the UNFILTERED list:
+   * once the user filters TO patches every row is a patch, so "core" has to be
+   * what decides whether the framework's own patches appear.
+   */
+  const isCurrentAddon = (m) => !!curAddon && m.addon === curAddon;
+  const coreFolded = (m) =>
+    !showCore
+    && m.kind === 'core'
+    && !m.issue
+    && !isCurrentAddon(m)
+    && !(m.isPatch && !patchesOnly);
+
+  let coreHidden = 0;
+  const visible = mods.filter((m) => {
+    if (!matchesQ(m)) return false;
+    if (issuesOnly && !m.issue) return false;      // AND: issues + patches → patches that broke
+    if (patchesOnly && !m.isPatch) return false;
+    if (coreFolded(m)) { coreHidden++; return false; }
+    return true;
+  });
+
+  // group by addon, sort rows within a group by load order
+  const groups = new Map();
+  for (const m of visible) {
+    if (!groups.has(m.addon)) groups.set(m.addon, []);
+    groups.get(m.addon).push(m);
+  }
+  for (const arr of groups.values()) arr.sort((a, b) => (a.order ?? 1e9) - (b.order ?? 1e9));
+
+  // group order: current-model addon → addons with issues → earliest load order
+  const groupList = [...groups.entries()].map(([addon, arr]) => ({
+    addon, arr,
+    kind: arr[0].kind,
+    issues: arr.filter((m) => m.issue).length,
+    minOrder: Math.min(...arr.map((m) => m.order ?? 1e9)),
+  })).sort((a, b) => {
+    const ac = a.addon === curAddon, bc = b.addon === curAddon;
+    if (ac !== bc) return ac ? -1 : 1;
+    if ((a.issues > 0) !== (b.issues > 0)) return a.issues > 0 ? -1 : 1;
+    return a.minOrder - b.minOrder;
+  });
+
+  elTraceEmpty.classList.add('hidden');
+  elTraceWrap.innerHTML = '';
+
+  // Missing-deps banner — imported but never defined (wrong asset bundle),
+  // which module_loader.js itself logs as an error. The usual "my widget
+  // silently doesn't run" cause.
+  if (Array.isArray(s.missing) && s.missing.length) {
+    const warn = document.createElement('div');
+    warn.className = 'trace-warn';
+    warn.innerHTML = `<b>${s.missing.length} missing dependenc${s.missing.length === 1 ? 'y' : 'ies'}</b> `
+      + `— imported but never defined (wrong asset bundle?): `
+      + s.missing.slice(0, 8).map((n) => `<code>${escHtml(n)}</code>`).join(' ')
+      + (s.missing.length > 8 ? ' …' : '');
+    elTraceWrap.appendChild(warn);
+  }
+
+  const KIND_LABEL = { core: 'core', oca: 'OCA', custom: 'custom', unknown: 'app?' };
+  const frag = document.createDocumentFragment();
+  for (const g of groupList) {
+    const grp = document.createElement('div');
+    grp.className = 'tgroup';
+    const pinned = g.addon === curAddon && curAddon;
+    grp.innerHTML = `
+      <div class="tgroup-head">
+        <span class="tgroup-caret">▾</span>
+        <span class="badge badge-${g.kind}" title="${escHtml(moduleEvidence(g.addon))}">${KIND_LABEL[g.kind]}</span>
+        <span class="tgroup-addon" title="${escHtml(g.addon)}">${highlight(escHtml(g.addon || '—'), q)}</span>
+        ${pinned ? '<span class="tgroup-pin" title="owns the model you are inspecting">● current</span>' : ''}
+        <span class="tgroup-meta">
+          ${g.issues ? `<span class="ttag ttag-bad">${g.issues} issue${g.issues === 1 ? '' : 's'}</span>` : ''}
+          <span class="ttag">${g.arr.length} module${g.arr.length === 1 ? '' : 's'}</span>
+        </span>
+      </div>
+      <div class="tgroup-body"></div>`;
+    const body = grp.querySelector('.tgroup-body');
+    for (const m of g.arr) body.appendChild(traceRow(m, q));
+    const head = grp.querySelector('.tgroup-head');
+    head.addEventListener('click', () => grp.classList.toggle('collapsed'));
+    frag.appendChild(grp);
+  }
+  elTraceWrap.appendChild(frag);
+
+  // Folded-core affordance — shown whenever core rows were actually hidden,
+  // including under a restrictive filter. Under "patches" those hidden rows are
+  // the framework's own patches, which is precisely the set that was
+  // unreachable before: the toggle that reveals them is right here.
+  if (!showCore && coreHidden) {
+    const line = document.createElement('div');
+    line.className = 'tcore-line';
+    line.textContent = `+ ${coreHidden} core framework module${coreHidden === 1 ? '' : 's'} hidden — show`;
+    line.title = 'Odoo/Enterprise JS. Any that failed are already shown above.';
+    line.addEventListener('click', () => { elTraceShowCore.checked = true; renderTrace(); });
+    elTraceWrap.appendChild(line);
+  }
+
+  if (!groupList.length) {
+    const none = document.createElement('div');
+    none.className = 'tcore-line';
+    none.style.cursor = 'default';
+    none.textContent = issuesOnly && patchesOnly ? 'No patch module failed or got stuck.'
+      : issuesOnly ? 'No failed or stuck modules.'
+      : patchesOnly ? (showCore
+          ? 'No module applies patch() here.'
+          : 'No non-core patches — tick “core” to include framework patches.')
+      : 'Nothing matches that filter.';
+    elTraceWrap.appendChild(none);
+  }
+
+  const patchCount = mods.filter((m) => m.isPatch).length;
+  elTraceCount.textContent =
+    `${s.started || 0} loaded`
+    + (s.failed ? ` · ${s.failed} failed` : '')
+    + (s.pending ? ` · ${s.pending} stuck` : '')
+    + (patchCount ? ` · ${patchCount} patch${patchCount === 1 ? '' : 'es'}` : '')
+    + ` · ${s.total || 0} defined`
+    + ` · ${visible.length} in ${groupList.length} addon${groupList.length === 1 ? '' : 's'}`;
+  elTraceStats.classList.remove('hidden');
+  elTraceWrap.classList.remove('hidden');
+}
+
 // ══ Tabs / model change ═════════════════════════════════════════════════════
+/**
+ * The page switched view type without changing model — kanban → form when you
+ * click a card, form → list on the breadcrumb, and so on.
+ *
+ * ⚠️ Nothing else tells the panel about this. The model is unchanged, and the
+ * webclient does not re-issue get_views (it already holds every arch of the
+ * action), so no ODOO_MODEL_UPDATED arrives and the Views tab kept showing the
+ * kanban's inheritance chain — with the Fields "Widget" column reading widgets
+ * off the same stale arch. content_script.js now watches the action manager and
+ * reports the switch; this drops exactly the two caches that are keyed on the
+ * view type. Map, Access and Triggers are model-level and are left alone.
+ */
+function onPageViewType(msg, sender) {
+  const tabId = sender?.tab?.id;
+  if (tabCtx.tabId != null && tabId != null && tabId !== tabCtx.tabId) return;
+  if (!ctx.model || msg.origin !== ctx.origin) return;
+  if (pinnedModel) return;                  // exploring the Map — the page is not ours to follow
+  const vt = msg.viewType;
+  if (typeof vt !== 'string' || vt === pageViewType) return;
+  pageViewType = vt;
+
+  // Invalidate against what the panel actually holds, not just the previous
+  // report: the first observer attach reports the type already in use, and
+  // re-fetching an arch we just read would be pointless traffic.
+  if (archWidgetsType && archWidgetsType !== vt) widgetsStale = true;
+  if (viewsData && viewsViewType !== vt) viewsData = null;
+
+  if (activeTab === 'views' && !viewsData) loadViews();
+  else if (activeTab === 'fields' && widgetsStale) refreshWidgets();
+}
+
+/** Re-read the Widget column against the view type now on screen. Cheap: one
+ *  get_views for the arch; the field list itself is not re-fetched. */
+async function refreshWidgets() {
+  widgetsStale = false;
+  archWidgets = null;
+  archWidgetsModel = null;
+  archWidgetsType = null;
+  if (!allFields.length) return;            // not loaded yet — ensureFields() will do it
+  await ensureArchWidgets();
+  renderFields();
+}
+
 function switchTab(tab) {
   activeTab = tab;
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
@@ -1582,13 +2294,17 @@ function switchTab(tab) {
 }
 
 async function ensureTabLoaded() {
+  if (activeTab === 'trace') { if (!traceData) loadTrace(); else renderTrace(); return; }
   if (!ctx.model || !ctx.origin) return;
   if (activeTab === 'rpc') { renderRpc(); return; }   // live log; no session needed
   if (!(await ensureOdoo())) {
-    showFieldsEmpty('This origin does not answer like an Odoo server, or you are logged out.<br /><small>No further requests were sent.</small>');
+    showPaneEmpty(activeTab,
+      'This origin does not answer like an Odoo server, or you are logged out.'
+      + '<br /><small>No further requests were sent.</small>');
     return;
   }
   if (activeTab === 'fields' && !allFields.length) loadFields();
+  else if (activeTab === 'fields' && widgetsStale) refreshWidgets();
   else if (activeTab === 'map' && !mapRendered) loadMap();
   else if (activeTab === 'views' && !viewsData) loadViews();
   else if (activeTab === 'access' && !accessData) loadAccess();
@@ -1604,6 +2320,8 @@ async function ensureTabLoaded() {
 function resetServerCaches() {
   _fieldsCache.clear();
   moduleKind = null;
+  moduleMeta = null;
+  odooAuthorTokens = new Set();   // learned from base/web/mail on the NEXT server
   groupNames = new Map();
   myGroupIds = new Set();
   viewGroupsField = undefined;
@@ -1611,6 +2329,11 @@ function resetServerCaches() {
   aclGroupField = undefined;
   archWidgets = null;
   archWidgetsModel = null;
+  archWidgetsType = null;
+  widgetsStale = false;
+  pageViewType = null;     // a different server means a different screen
+  extrasAvailable = true;
+  extrasWarned = false;    // the next server may well have Technical access
 }
 
 async function onModel(model, origin, viewId, tabId) {
@@ -1619,6 +2342,8 @@ async function onModel(model, origin, viewId, tabId) {
   if (origin !== ctx.origin) {
     rpcLog = [];                            // new page → fresh RPC monitor
     resetServerCaches();
+    setPinned(false);                       // a pin is meaningless on another server
+    modelHistory = [];
   }
 
   const changed = model !== ctx.model || origin !== ctx.origin;
@@ -1635,6 +2360,7 @@ async function onModel(model, origin, viewId, tabId) {
   accessData = null;
   triggersData = null;
   mapRendered = false;
+  widgetsStale = false;      // ensureFields() re-reads the arch for the new model
   btnExport.disabled = true;
 
   elModel.textContent = model;
@@ -1646,8 +2372,9 @@ async function onModel(model, origin, viewId, tabId) {
 }
 
 function refreshCurrent() {
+  if (activeTab === 'trace') { traceData = null; loadTrace(); return; }
   if (!ctx.model) return;
-  if (activeTab === 'fields') { allFields = []; archWidgets = null; archWidgetsModel = null; loadFields(); }
+  if (activeTab === 'fields') { allFields = []; archWidgets = null; archWidgetsModel = null; archWidgetsType = null; loadFields(); }
   else if (activeTab === 'map') { allFields = []; mapRendered = false; loadMap(); }
   else if (activeTab === 'views') { viewsData = null; loadViews(); }
   else if (activeTab === 'access') { accessData = null; loadAccess(); }
@@ -1707,8 +2434,17 @@ function showGate({ title, msg, host, enable = false, reload = false, options = 
 
 /** Decide what the panel should show right now. */
 async function route() {
-  const { odoo_current, odoo_tab } = await chrome.storage.session.get(['odoo_current', 'odoo_tab']);
+  const { odoo_tab } = await chrome.storage.session.get('odoo_tab');
   if (odoo_tab) tabCtx = odoo_tab;
+
+  // Model state is stored per tab (see background.js). Read the slot belonging
+  // to the tab this panel was opened from, so a second Odoo tab in another
+  // window cannot re-point the panel at a different instance.
+  let odoo_current = null;
+  if (tabCtx.tabId != null) {
+    const key = `odoo_current:${tabCtx.tabId}`;
+    odoo_current = (await chrome.storage.session.get(key))[key] || null;
+  }
 
   // 1. a model was detected on a granted host → normal operation
   if (odoo_current?.model && await hasPerm(odoo_current.origin)) {
@@ -1790,6 +2526,7 @@ $('btn-zoom-out').addEventListener('click', () => { zoomIdx = Math.max(zoomIdx -
 
 btnRefresh.addEventListener('click', refreshCurrent);
 btnCopyModel.addEventListener('click', () => copyText(ctx.model));
+btnUnpin.addEventListener('click', unpinAndFollowPage);
 btnExport.addEventListener('click', exportCSV);
 
 btnEnable.addEventListener('click', enableSite);
@@ -1803,6 +2540,12 @@ elMapBack.addEventListener('click', mapBack);
 elRpcRecord.addEventListener('click', toggleRpcRecord);
 elRpcClear.addEventListener('click', clearRpc);
 elRpcSearch.addEventListener('input', renderRpc);
+
+elTraceRefresh.addEventListener('click', () => { traceData = null; loadTrace(); });
+elTraceSearch.addEventListener('input', () => { if (traceData) renderTrace(); });
+elTraceIssues.addEventListener('change', () => { if (traceData) renderTrace(); });
+elTraceShowCore.addEventListener('change', () => { if (traceData) renderTrace(); });
+elTracePatches.addEventListener('change', () => { if (traceData) renderTrace(); });
 
 elMapWrap.addEventListener('mouseover', (e) => {
   const box = e.target.closest('.erd-tbox');
@@ -1846,13 +2589,21 @@ document.addEventListener('click', (e) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === 'ODOO_MODEL_UPDATED' && msg.model) {
+    // Another Odoo tab is not this panel's business.
+    if (tabCtx.tabId != null && msg.tabId != null && msg.tabId !== tabCtx.tabId) return;
+    // Pinned (exploring from the Map) → the page may navigate all it likes.
+    if (pinnedModel && msg.model !== ctx.model) return;
     setGate(false);
     if (msg.model !== ctx.model) { modelHistory = []; updateMapBack(); }
     onModel(msg.model, msg.origin, msg.viewId, msg.tabId);
+  } else if (msg.type === 'ODOO_VIEW_TYPE') {
+    onPageViewType(msg, sender);
   } else if (msg.type === 'ODOO_TAB_ACTIVE') {
     tabCtx = { tabId: msg.tabId, origin: msg.origin };
+    pageViewType = null;                    // another tab, another screen
+    setPinned(false);                       // new tab → follow it
     route();
   } else if (msg.type === 'ODOO_RPC_CALL') {
     ingestRpc(msg);

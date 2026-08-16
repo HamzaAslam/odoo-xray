@@ -24,6 +24,8 @@
       <div class="model-bar">
         <span class="pill-label">MODEL</span>
         <span id="current-model" class="model-name" title="">—</span>
+        <button id="btn-unpin" class="icon-btn pin-btn hidden"
+                title="Pinned to this model — the page's own navigation will not move the panel. Click to follow the page again.">📌</button>
         <button id="btn-copy-model" class="icon-btn" title="Copy model name" disabled>⎘</button>
         <button id="btn-refresh" class="icon-btn" title="Re-fetch current tab" disabled>↻</button>
       </div>
@@ -35,6 +37,7 @@
         <button class="tab"        data-tab="access" role="tab">Access</button>
         <button class="tab"        data-tab="triggers" role="tab">Triggers</button>
         <button class="tab"        data-tab="rpc"    role="tab">RPC</button>
+        <button class="tab"        data-tab="trace"  role="tab">Trace</button>
       </nav>
     </header>
 
@@ -89,7 +92,7 @@
               <th class="col-field">Field</th>
               <th class="col-type">Type</th>
               <th class="col-comodel">Linked Model</th>
-              <th class="col-widget" title="JS widget rendering this field on the combined form view">Widget</th>
+              <th class="col-widget" title="JS widget rendering this field on the combined arch of the view currently on screen">Widget</th>
               <th class="col-extra">Extra</th>
               <th class="col-origin">Origin</th>
             </tr>
@@ -191,6 +194,25 @@
       <div id="rpc-empty" class="empty-state">
         <div class="empty-icon">📡</div>
         <p id="rpc-empty-msg">Interact with the Odoo page to capture its ORM calls —<br />spot slow methods and N+1 read / search_read bursts</p>
+      </div>
+    </section>
+
+    <section id="pane-trace" class="pane hidden">
+      <div class="toolbar">
+        <button id="trace-refresh" class="btn" title="Re-read the module loader">↻ Snapshot</button>
+        <input type="search" id="trace-search" placeholder="Filter module name…" autocomplete="off" />
+        <label class="trace-toggle"><input type="checkbox" id="trace-issues-only" /> issues only</label>
+        <label class="trace-toggle" title="Odoo/Enterprise framework JS. Off by default so your addons and any that failed stay in view. Combines with the other two filters."><input type="checkbox" id="trace-show-core" /> core</label>
+        <label class="trace-toggle" title="Only modules that apply patch(). Framework patches stay folded away unless “core” is ticked too."><input type="checkbox" id="trace-patches-only" /> patches</label>
+      </div>
+      <div id="trace-stats" class="stats-bar hidden">
+        <span id="trace-count"></span>
+        <span id="trace-hint">grouped by addon · your code first</span>
+      </div>
+      <div id="trace-wrap" class="list-wrap hidden"></div>
+      <div id="trace-empty" class="empty-state">
+        <div class="empty-icon">🧵</div>
+        <p id="trace-empty-msg">Snapshot the JS module loader to see the addons in play —<br />your code and any that failed or got stuck, framework noise folded away</p>
       </div>
     </section>
 

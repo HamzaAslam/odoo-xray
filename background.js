@@ -93,6 +93,14 @@ chrome.action.onClicked.addListener(async (tab) => {
 // listens to, so everything arriving here is untrusted. The model is re-validated
 // and the origin is taken from sender.origin (set by Chrome, not by the page) so a
 // page cannot point the panel at a third-party host.
+//
+// 2.8.1 — the detected model is stored PER TAB. It used to live in a single
+// `odoo_current` key, so with two Odoo tabs open (prod + staging is the normal
+// case) the panel showed whichever tab last happened to fire an RPC, and the
+// two instances' schemas got mixed. The panel reads the key for the tab it was
+// opened from; keys die with their tab.
+const currentKey = (tabId) => `odoo_current:${tabId}`;
+
 chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.type !== 'ODOO_MODEL_DETECTED') return;
 
@@ -112,8 +120,14 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
     tabId,
   };
 
-  chrome.storage.session.set({ odoo_current: payload });
+  chrome.storage.session.set({ [currentKey(tabId)]: payload });
   chrome.runtime
     .sendMessage({ type: 'ODOO_MODEL_UPDATED', ...payload })
     .catch(() => { /* panel closed — storage covers it */ });
+});
+
+// Session storage is memory-backed but a long-lived browser accumulates one key
+// per Odoo tab ever opened; drop each when its tab goes away.
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.remove(currentKey(tabId)).catch(() => {});
 });

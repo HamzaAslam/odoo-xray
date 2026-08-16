@@ -7,15 +7,17 @@
 </p>
 
 <p align="center">
-  <a href="CHROME_STORE_LINK"><img src="https://img.shields.io/chrome-web-store/v/YOUR_ID?label=Chrome%20Web%20Store"></a>
-  <a href="CHROME_STORE_LINK"><img src="https://img.shields.io/chrome-web-store/users/YOUR_ID?label=users"></a>
   <img src="https://img.shields.io/badge/Odoo-14%20%E2%86%92%2019-blue">
+  <img src="https://img.shields.io/badge/version-2.8.6-lightgrey">
+  <img src="https://img.shields.io/badge/Manifest-v3-orange">
   <img src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
+<!-- Add a demo GIF at docs/demo.gif, then uncomment:
 <p align="center">
   <img src="docs/demo.gif" width="880" alt="Odoo X-Ray demo">
 </p>
+-->
 
 ## What it is
 
@@ -31,12 +33,13 @@ read-method allowlist in the code, not just promised in this file. See
 
 | Tab | What it shows |
 |---|---|
-| **Fields** | Every relationship on the model (many2one / one2many / many2many): the related model, its database table, the inverse field, the join table for many2many, the **widget** rendering it on the form, and whether the field came from Odoo core, an OCA module, or custom code. |
-| **Map** | The model's relationships drawn as an ER diagram. Click any related table to open that model in the panel. |
-| **Views** | Every `ir.ui.view` that composes the view you're on — form, list, kanban, pivot, whichever is rendered — in the order Odoo applies them, with the owning module, external ID, base vs inherited (the rendered one marked **current**), group restrictions, and the exact XML each one changes. Filter by a field name to see only the views that touch it. |
+| **Fields** | Every relationship on the model (many2one / one2many / many2many): the related model, its database table, the inverse field, the join table and FK columns for many2many, the **widget** rendering it on the view you are actually looking at, and whether the field came from Odoo core, an OCA module, or custom code. |
+| **Map** | The model's relationships drawn as an ER diagram. Click any related table to open that model in the panel — the panel **pins** itself while you explore, so the page navigating underneath you doesn't drag it away. |
+| **Views** | Every `ir.ui.view` that composes the view you're on — form, list, kanban, pivot, whichever is rendered — in the order Odoo applies them, with the owning module, external ID, base vs inherited (the rendered one marked **current**), group restrictions, and the exact XML each one changes. Children with `mode="primary"` are listed too — marked *not applied here*, since Odoo builds a separate view from them rather than applying them to this one. Filter by a field name to see only the views that touch it. |
 | **Access** | The access rules (`ir.model.access`) and record rules (`ir.rule`) for the model, marked by whether they apply to you, plus your effective create/read/write/delete rights. Works for non-admin users. |
 | **Triggers** | The automated actions, server actions (including contextual "cog-menu" actions bound to the model), crons, and SQL constraints that run on the model — each with its external ID. |
 | **RPC** | A live log of the server calls the page makes as you use it: which method, on which model, how long it took, how many records came back. Button-triggered calls (`call_button`) are marked. It flags when the same call repeats many times (the N+1 pattern that slows a screen down). |
+| **Trace** | A snapshot of the client's JS module loader: which addons are in play, in load order, which modules apply `patch()` and what they import, and anything that failed, got stuck on unmet dependencies, or was imported but never defined. Framework noise is folded away by default. |
 
 ## When it's useful
 
@@ -45,17 +48,19 @@ read-method allowlist in the code, not just promised in this file. See
 - Reading the sequence of server calls a screen makes, to find one that's slow or misbehaving
   (for example, tracking down a POS load call that's breaking a customization).
 - Seeing what automations, crons, or constraints run on a model when a record changes.
+- Working out why your JS isn't running — a module that failed, never started, or patched something
+  after you did.
 - Understanding how a model connects to the rest of the database.
 
 ## Install
 
-**Chrome Web Store:** [install here](CHROME_STORE_LINK)
-
-**From source:**
+**From source (Developer mode):**
 ```bash
 git clone https://github.com/HamzaAslam/odoo-xray
-# chrome://extensions → turn on Developer mode → Load unpacked → pick the folder
+# chrome://extensions → enable Developer mode → Load unpacked → select the folder
 ```
+
+A Chrome Web Store release is planned.
 
 Open an Odoo screen and click the icon. The first time you use it on an Odoo instance, click
 **Enable on this site** once.
@@ -73,13 +78,20 @@ and falls back to the old one:
 | `has_access` (v18+) replaced `check_access_rights` (older) | tries the new one, falls back |
 | `groups_id` became `group_ids` on some models in v19 | detects which name exists and uses it |
 | `ir.rule` / `ir.model.access` group links | resolved per server before reading |
+| `window.odoo.loader` (v17+) vs the `__DEBUG__` AMD registry (v14–16) | reads whichever the page has |
 
 Where a name is version-specific, X-Ray asks `fields_get` which name **this** server has
 rather than branching on a version number. Version strings lie: a database mid-upgrade, a
 backported module or a fork all report a version whose schema they do not actually have.
 
 If your user doesn't have Technical access, the tabs still work as far as your permissions allow —
-you get a note instead of a broken panel.
+you get a note instead of a broken panel. Two things degrade specifically: module origin badges fall
+back to a static list of core modules (and say "unverified" rather than guessing "custom"), and
+many2many storage names fall back to Odoo's naming convention, marked with a `~`.
+
+**Multiple Odoo tabs.** The panel follows the tab you opened it from and keeps the detected model
+per tab, so prod and staging side by side no longer overwrite each other. Click the toolbar icon on
+another tab to move the panel there.
 
 ## How it works
 
@@ -97,16 +109,20 @@ Details, including the security model, are in [SECURITY.md](SECURITY.md).
 - No analytics, no telemetry, no servers of its own, no ads. Nothing leaves your browser.
 - No `cookies` permission. Your session cookie is attached by the browser, as with any page; the
   extension can't read it.
-- The only things it stores are the current model, view, and your zoom level.
+- The only things it stores are the current model and view per tab, and your zoom level.
 - Granting a host grants every port on it — Chrome match patterns cannot carry a port.
   See [SECURITY.md](SECURITY.md).
 
-Full threat model: [SECURITY.md](SECURITY.md) · Privacy policy: [PRIVACY.md](PRIVACY.md)
+Full threat model: [SECURITY.md](SECURITY.md) · Privacy policy: [PRIVACY.md](PRIVACY.md) ·
+Version history: [CHANGELOG.md](CHANGELOG.md)
 
 ## Roadmap
 
-- [ ] "Model" tab: the `_inherit` chain and which module added which method
+- [ ] "Model" tab: the `_inherit` chain (from `ir.model.modules`) and which module added what
 - [ ] Copy-ready XPath generator (click a node → get the inheritance snippet)
+- [ ] Which `ir.actions.act_window` opened this screen — its domain, context and `view_ids`
+- [ ] Non-relational fields: stored / related / computed / `depends`, and Studio-created fields
+- [ ] RPC: time-windowed N+1 detection and a cumulative-time summary
 - [ ] Firefox port
 - [ ] A companion Odoo module, for people who can't install browser extensions
 

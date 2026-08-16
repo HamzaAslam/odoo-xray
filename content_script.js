@@ -68,6 +68,63 @@ if (!window.__odooInspectorRelay) {
     return null;
   }
 
+  // ── View-type watcher ─────────────────────────────────────────────────────
+  // Switching kanban → form inside the same action changes nothing the panel can
+  // otherwise see: the model is identical, and the webclient does NOT re-issue
+  // get_views because it already holds both archs from the action load — so no
+  // RPC announces the switch, and send() above would dedupe it anyway. The Views
+  // tab and the Fields "Widget" column are both keyed on the view type, so
+  // without this the panel kept showing the kanban's inheritance chain while a
+  // form was on screen.
+  //
+  // Odoo's action manager swaps the controller root wholesale on a view switch,
+  // and that root is a DIRECT child of `.o_action_manager` on every version
+  // 14–19. childList on that one node is therefore the whole signal, and it
+  // costs nothing: none of the subtree churn a kanban render produces reaches
+  // the observer.
+  let _viewType = null;
+  let _vtTimer = null;
+
+  function pushViewType() {
+    const vt = activeViewType();
+    if (!vt || vt === _viewType) return;   // null = mid-switch; don't flap the panel
+    _viewType = vt;
+    chrome.runtime.sendMessage({
+      type: 'ODOO_VIEW_TYPE',
+      viewType: vt,
+      origin: window.location.origin,
+    }).catch(() => { /* panel closed */ });
+  }
+
+  function scheduleViewTypeCheck() {
+    if (_vtTimer) return;                  // coalesce a burst of mutations
+    _vtTimer = setTimeout(() => { _vtTimer = null; pushViewType(); }, 250);
+  }
+
+  let _vtObserver = null;
+  let _vtRoot = null;
+  function ensureViewObserver() {
+    try {
+      const root = document.querySelector('.o_action_manager');
+      if (!root || root === _vtRoot) return;      // absent (still booting) or already watched
+      if (_vtObserver) _vtObserver.disconnect();  // SPA replaced the container
+      _vtRoot = root;
+      _vtObserver = new MutationObserver(scheduleViewTypeCheck);
+      _vtObserver.observe(root, { childList: true });
+      scheduleViewTypeCheck();
+    } catch { /* never break the page */ }
+  }
+
+  // The script runs at document_start, so the action manager does not exist yet.
+  // Attach on DOM ready and again on the events that prove the webclient is
+  // alive — cheap, since ensureViewObserver() is a no-op once attached.
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', ensureViewObserver, { once: true });
+  } else {
+    ensureViewObserver();
+  }
+  setTimeout(ensureViewObserver, 1500);
+
   let _last = { model: null, viewId: null };
 
   function send(model, viewId) {
@@ -94,17 +151,19 @@ if (!window.__odooInspectorRelay) {
   }
 
   checkHash();
-  window.addEventListener('hashchange', checkHash);
+  window.addEventListener('hashchange', () => { checkHash(); ensureViewObserver(); scheduleViewTypeCheck(); });
 
   // ── Strategy 2: relay from rpc_interceptor.js (v17–19) ────────────────────
   window.addEventListener('odoo-field-inspector:rpc', (e) => {
     const d = e?.detail;
+    ensureViewObserver();
     if (d?.model) send(d.model, d.viewId);
   });
 
   // ── RPC monitor relay → panel (metadata only) ─────────────────────────────
   window.addEventListener('odoo-field-inspector:rpc-call', (e) => {
     const d = e?.detail;
+    ensureViewObserver();
     if (!d || typeof d.method !== 'string' || !MODEL_RE.test(d.model || '')) return;
     chrome.runtime.sendMessage({
       type: 'ODOO_RPC_CALL',
@@ -141,6 +200,36 @@ if (!window.__odooInspectorRelay) {
         sendResponse({ ok: true, viewType: activeViewType() });
       }
       return;                                          // sync response
+    }
+
+    // E. JS module trace (Trace tab): ask the MAIN world to read odoo.loader
+    if (msg?.type === 'ODOO_TRACE_COLLECT') {
+      if (msg.origin && msg.origin !== window.location.origin) {
+        sendResponse({ ok: false, error: 'origin rejected' });
+        return;                                        // sync
+      }
+      const nonce = 'x' + Math.random().toString(36).slice(2);
+      let done = false;
+      const finish = (payload) => {
+        if (done) return;
+        done = true;
+        window.removeEventListener('odoo-xray:trace-data', onData);
+        sendResponse(payload);
+      };
+      const onData = (ev) => {
+        const d = ev && ev.detail;
+        if (!d || d.nonce !== nonce) return;           // not our reply
+        finish({ ok: true, trace: d.trace || null });
+      };
+      window.addEventListener('odoo-xray:trace-data', onData);
+      try {
+        window.dispatchEvent(new CustomEvent('odoo-xray:trace-collect', { detail: { nonce } }));
+      } catch {
+        finish({ ok: false, error: 'could not reach the page' });
+        return true;
+      }
+      setTimeout(() => finish({ ok: false, error: 'no response from the page (is it a loaded Odoo tab?)' }), 1500);
+      return true;                                     // async response
     }
 
     if (msg?.type !== 'ODOO_RPC') return;              // not ours — let others handle

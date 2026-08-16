@@ -67,6 +67,157 @@
     try { recording = e?.detail?.recording !== false; } catch { /* ignore */ }
   });
 
+  // ── JS module trace (Trace tab) ───────────────────────────────────────────
+  // Read-only snapshot of Odoo's module loader (module_loader.js defines a
+  // `ModuleLoader` on window.odoo.loader with these fields, stable v17–19):
+  //   factories : Map<name, {fn, deps}>   every module that was *defined*
+  //   modules   : Map<name, value>        modules that *started*, in start order
+  //   failed    : Set<name>               modules whose factory threw
+  //   jobs      : Set<name>               defined but not yet started (stuck)
+  // The start order of `modules` is the JS load order — core first, form/pos last.
+  // v14–16 predate module_loader.js: the AMD loader (web/static/src/js/boot.js)
+  // sets no window.odoo.loader and keeps a *plain-object* registry on
+  // odoo.__DEBUG__ — handled by readLegacyDebugTrace() below.
+  // Purely observational: we never call define, never mutate the loader.
+  const EVENT_TRACE_REQ = 'odoo-xray:trace-collect';
+  const EVENT_TRACE_RES = 'odoo-xray:trace-data';
+
+  function readModuleTrace() {
+    const out = { ok: false, shape: null, order: [], modules: [], stats: {} };
+    try {
+      const loader = window.odoo && window.odoo.loader;
+      if (!loader || !(loader.factories instanceof Map)) {
+        // No v17+ ModuleLoader → try the pre-17 (v14–16) __DEBUG__ AMD loader.
+        return readLegacyDebugTrace(out);
+      }
+      const factories = loader.factories;
+      const started = loader.modules instanceof Map ? loader.modules : new Map();
+      const failed  = loader.failed  instanceof Set ? loader.failed  : new Set();
+      const jobs    = loader.jobs    instanceof Set ? loader.jobs    : new Set();
+
+      // reverse edges (how many modules import each) + deps that were never defined
+      const dependents = new Map();
+      const missing = new Set();
+      for (const [, def] of factories) {
+        const deps = (def && def.deps) || [];
+        for (const d of deps) {
+          dependents.set(d, (dependents.get(d) || 0) + 1);
+          if (!factories.has(d)) missing.add(d);
+        }
+      }
+
+      out.ok = true;
+      out.shape = 'module-loader';
+      out.order = [...started.keys()];                 // JS load order
+
+      let i = 0;
+      const startIndex = new Map(out.order.map((n) => [n, i++]));
+      for (const [name, def] of factories) {
+        const deps = (def && def.deps) || [];
+        out.modules.push({
+          name,
+          deps,
+          dependents: dependents.get(name) || 0,
+          started: started.has(name),
+          failed: failed.has(name),
+          pending: jobs.has(name),
+          order: startIndex.has(name) ? startIndex.get(name) : null,
+        });
+      }
+      out.stats = {
+        total: factories.size,
+        started: started.size,
+        failed: failed.size,
+        pending: jobs.size,
+        missing: [...missing],
+      };
+    } catch (e) {
+      out.reason = String((e && e.message) || e);
+    }
+    return out;
+  }
+
+  // Pre-17 (v14–16) AMD loader — web/static/src/js/boot.js. No window.odoo.loader;
+  // the registry is plain objects on odoo.__DEBUG__ (+ odoo.remainingJobs), not
+  // Map/Set. We only READ fields here — never call the __DEBUG__ helper fns
+  // (getFailedJobs, getDependencies, …), to stay purely observational.
+  //   factories : {name: fn}      obj  — every module *defined* (kept forever)
+  //   services  : {name: value}   obj  — modules that *started* (≈ load order)
+  //   remainingJobs: [{name,deps}] arr — defined but not yet started (stuck)
+  //   __DEBUG__.jsModules: {missing[], failed[], unloaded[], cycle}  — a
+  //     post-boot snapshot (name arrays), populated only after didLogInfo
+  //     resolves; absent mid-boot, so failed/missing degrade to empty then.
+  // Deps do NOT survive per-module: boot.js discards a job on start, so only
+  // still-pending jobs carry .deps. The dependents graph is therefore
+  // unavailable for loaded modules on this loader and reported as 0.
+  function readLegacyDebugTrace(out) {
+    try {
+      const odoo = window.odoo;
+      const dbg = odoo && odoo.__DEBUG__;
+      const factories = dbg && dbg.factories;
+      if (!factories || typeof factories !== 'object') {
+        out.reason = 'no module loader on this page (Odoo not booted, or unsupported version)';
+        return out;
+      }
+      const services = (dbg.services && typeof dbg.services === 'object') ? dbg.services : {};
+      const pendingJobs = Array.isArray(odoo.remainingJobs) ? odoo.remainingJobs : [];
+      const jm = (dbg.jsModules && typeof dbg.jsModules === 'object') ? dbg.jsModules : {};
+
+      const asNames = (a) => (Array.isArray(a) ? a : [])
+        .map((x) => (typeof x === 'string' ? x : (x && x.name) || String(x)));
+
+      const defined = Object.keys(factories);
+      const order   = Object.keys(services);             // insertion ≈ load order
+      const started = new Set(order);
+      const pending = new Set(pendingJobs.map((j) => j && j.name).filter(Boolean));
+      const failed  = new Set(asNames(jm.failed));
+      const missing = asNames(jm.missing);
+
+      // deps only for still-pending jobs (see note above)
+      const depsByName = new Map();
+      for (const j of pendingJobs) {
+        if (j && j.name && Array.isArray(j.deps)) depsByName.set(j.name, j.deps);
+      }
+
+      out.ok = true;
+      out.shape = 'debug-legacy';
+      out.order = order;
+
+      let i = 0;
+      const startIndex = new Map(order.map((n) => [n, i++]));
+      for (const name of defined) {
+        out.modules.push({
+          name,
+          deps: depsByName.get(name) || [],
+          dependents: 0,                                 // graph not retained pre-17
+          started: started.has(name),
+          failed: failed.has(name),
+          pending: pending.has(name),
+          order: startIndex.has(name) ? startIndex.get(name) : null,
+        });
+      }
+      out.stats = {
+        total: defined.length,
+        started: started.size,
+        failed: failed.size,
+        pending: pending.size,
+        missing,
+      };
+    } catch (e) {
+      out.reason = String((e && e.message) || e);
+    }
+    return out;
+  }
+
+  window.addEventListener(EVENT_TRACE_REQ, (e) => {
+    let nonce = null;
+    try { nonce = e && e.detail && e.detail.nonce; } catch { /* ignore */ }
+    const trace = readModuleTrace();
+    try {
+      window.dispatchEvent(new CustomEvent(EVENT_TRACE_RES, { detail: { nonce, trace } }));
+    } catch { /* ignore */ }
+  });
+
   // SECURITY: injected into every granted page (Odoo can live anywhere), so the
   // match must be strict — same origin AND an exact path, so a cross-origin URL
   // like https://evil.tld/track?u=/web/dataset/call_kw is ignored.

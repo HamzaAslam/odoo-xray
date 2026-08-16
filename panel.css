@@ -171,6 +171,11 @@ h1 {
 .icon-btn:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
 .icon-btn:disabled { opacity: .35; cursor: default; }
 
+/* Pin — shown only while the panel is held on a model reached from the Map,
+   so the page's own navigation cannot yank the panel away mid-exploration. */
+.pin-btn { border-color: var(--accent); color: var(--accent); }
+.model-name.is-pinned { text-decoration: underline dotted; text-underline-offset: 3px; }
+
 /* ── Tabs ───────────────────────────────────────────────────────────────── */
 .tabs { display: flex; gap: 0.2rem; }
 
@@ -755,6 +760,11 @@ mark, .vtarget mark { background: #ffe08a; color: #1b1b20; }
 .vrow.is-primary { border-left-color: rgba(137,180,250,.30); }   /* base view  */
 .vrow.is-ext     { border-left-color: rgba(166,227,161,.30); }   /* inherited  */
 .vrow.is-current { border-left-color: var(--accent); }           /* rendered — strongest, wins */
+/* primary children: listed for orientation, but Odoo does NOT apply them here */
+.vrow.is-detached          { border-left-color: rgba(249,226,175,.35); border-left-style: dashed; }
+.vrow.is-detached .vname   { opacity: .8; }
+.is-detached .vrole        { color: var(--yellow); }
+.vtag-detached { background: rgba(249,226,175,.14); color: var(--yellow); }
 .vrole { font-size: var(--fs-xs); width: 1rem; flex-shrink: 0; text-align: center; }
 .is-primary .vrole { color: var(--accent); }
 .is-ext     .vrole { color: var(--green); }
@@ -904,3 +914,55 @@ mark, .vtarget mark { background: #ffe08a; color: #1b1b20; }
   opacity: .65;
   letter-spacing: 0;
 }
+
+/* ── Trace tab (JS module loader) ─────────────────────────────────────────── */
+.trace-toggle { font-size: var(--fs-xs); color: var(--fg-muted); display: inline-flex; align-items: center; gap: 0.3rem; white-space: nowrap; }
+.trace-warn {
+  margin: 0 0 0.4rem; padding: 0.4rem 0.55rem; border-radius: 6px;
+  background: var(--peach-bg, rgba(250,179,135,.12));
+  border: 1px solid rgba(250,179,135,.4);
+  font-size: var(--fs-xs); line-height: 1.5;
+}
+.trace-warn code, .tdeps code {
+  font-family: var(--mono); font-size: 0.92em;
+  background: var(--bg); padding: 0.02rem 0.28rem; border-radius: 4px;
+  border: 1px solid var(--border-light);
+}
+.trow { border-left: 2px solid transparent; border-bottom: 1px solid var(--border-light); padding: 0.3rem 0.5rem; }
+.trow:hover { background: var(--zebra); }
+.trow-started   { border-left-color: rgba(137,180,250,.30); }
+.trow-failed    { border-left-color: var(--red, #f38ba8); }
+.trow-pending   { border-left-color: var(--peach, #fab387); }
+.trow-unstarted { border-left-color: var(--overlay, #6c7086); opacity: 0.75; }
+.trow-head { display: flex; align-items: center; gap: 0.4rem; }
+.tseq { font-family: var(--mono); font-size: var(--fs-xs); color: var(--fg-muted); min-width: 2.5rem; text-align: right; }
+.trole { width: 1rem; flex-shrink: 0; text-align: center; font-size: var(--fs-xs); }
+.trow-started   .trole { color: var(--accent); }
+.trow-failed    .trole { color: var(--red, #f38ba8); }
+.trow-pending   .trole { color: var(--peach, #fab387); }
+.tname { flex: 1; font-family: var(--mono); font-size: var(--fs-sm, 0.8rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tmeta { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0.15rem 0 0 3rem; }
+.ttag { font-size: var(--fs-xs); font-family: var(--mono); color: var(--fg-muted); border: 1px solid var(--border-light); border-radius: 4px; padding: 0 0.3rem; }
+.ttag-bad  { color: var(--red, #f38ba8);  border-color: rgba(243,139,168,.4); }
+.ttag-warn { color: var(--peach, #fab387); border-color: rgba(250,179,135,.4); }
+.ttag-patch { color: var(--mauve, #cba6f7); border-color: rgba(203,166,247,.45); }
+.tdeps { margin: 0.3rem 0 0.1rem 3rem; display: flex; flex-wrap: wrap; gap: 0.25rem; }
+
+/* addon grouping */
+.tgroup { border: 1px solid var(--border-light); border-radius: 6px; overflow: hidden; margin: 0 0 0.5rem; }
+.tgroup-head { display: flex; align-items: center; gap: 0.4rem; padding: 0.32rem 0.5rem; background: var(--zebra); cursor: pointer; user-select: none; }
+.tgroup-head:hover { filter: brightness(1.08); }
+.tgroup-caret { width: 0.8rem; text-align: center; font-size: var(--fs-xs); color: var(--fg-muted); transition: transform .1s ease; }
+.tgroup.collapsed .tgroup-caret { transform: rotate(-90deg); }
+.tgroup.collapsed .tgroup-body { display: none; }
+.tgroup-addon { font-family: var(--mono); font-weight: 600; font-size: var(--fs-sm, 0.8rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tgroup-pin { color: var(--accent); font-size: var(--fs-xs); white-space: nowrap; }
+.tgroup-meta { margin-left: auto; display: flex; align-items: center; gap: 0.3rem; flex-shrink: 0; }
+.tgroup-body .trow:last-child { border-bottom: none; }
+
+.tcore-line {
+  text-align: center; padding: 0.45rem; margin-top: 0.25rem;
+  border: 1px dashed var(--border-light); border-radius: 6px;
+  color: var(--fg-muted); font-size: var(--fs-xs); cursor: pointer;
+}
+.tcore-line:hover { color: var(--fg); border-color: var(--fg-muted); }

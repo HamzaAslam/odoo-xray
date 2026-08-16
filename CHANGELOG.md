@@ -1,265 +1,245 @@
 # Changelog
 
-All notable changes to this project are documented here.
-Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](https://semver.org/).
+All notable changes to Odoo X-Ray. Dates are release dates; versions follow
+[semver](https://semver.org/) loosely — the minor number moves when a tab or a
+capability is added, the patch number when behaviour is corrected.
 
-## [2.4.4] — 2026-08-01
+## [2.8.6]
 
-### Changed
-- **The RPC monitor no longer logs X-Ray's own reads.** The panel proxies its
-  requests through the page, so the page interceptor used to capture them —
-  cluttering the monitor and, in edge cases, re-pointing the detected model at a
-  metadata model (e.g. showing `base.view_view_form`). Internal requests now carry
-  an `X-Odoo-Xray` header and are skipped by the interceptor (they're also no
-  longer cloned/parsed, so they cost the page nothing). Read-only guarantee
-  unchanged.
-
-### Performance
-- Views tab loads the module-origin map and group names in parallel instead of
-  sequentially.
-
-### Docs / repo
-- Normalised leftover "Inspector" naming to "X-Ray" in UI strings and docs
-  (internal event/guard identifiers left untouched). Added `.gitignore` and
-  `scripts/pack.sh` (Web Store-ready zip, `manifest.json` at the root). README
-  Views/Triggers rows updated for view-type awareness and contextual actions.
-
-## [2.4.3] — 2026-08-01
+Bug-fix release. One behaviour changed, nothing else touched.
 
 ### Fixed
-- **Views tab only ever resolved the _form_ view.** On a kanban/list/pivot/…
-  screen (e.g. the Inventory overview, a `stock.picking.type` kanban) it still
-  showed the form chain. The content script now reads the rendered view type from
-  the page DOM (`o_<type>_view` / `o_view_controller`, stable v14–19) and the tab
-  resolves and composes _that_ type's inheritance instead. Falls back to `form`
-  when the type can't be determined. Read-only; the new page message only reports
-  a view-type string.
 
-### Added
-- **Separator between the base/current view and the inherited views.** A labeled
-  `↳ inherited views` divider is inserted before the first extension row, so the
-  rendered view is clearly set apart from the layers applied on top. The count now
-  names the type ("N views compose this kanban view").
+- **Odoo Enterprise modules were still badged "custom" on some deployments.**
+  2.8.3 matched the author against a hardcoded spelling of `Odoo S.A.`, so a
+  server whose manifests spell it any other way still had its whole Enterprise
+  tree called third-party — `sale_subscription` on Odoo SaaS being the reported
+  case. Guessing the spelling was the wrong approach. `base`, `web` and `mail`
+  are Odoo's own on every deployment there has ever been, so X-Ray now **reads
+  their author column and treats that string as this server's Odoo author**,
+  exactly as it already asks `fields_get` which field names this server has
+  rather than branching on a version number. Learned per server, dropped with
+  the other per-server caches.
+- Secondary rule for the same class of failure: an author beginning with `Odoo`
+  **combined with** the `OEEL-1` licence is Odoo's. Neither signal alone is
+  enough — an integrator may be called "Odoo Partner Ltd", and Odoo tells App
+  Store authors they may ship OEEL-1 modules — so both are required, and the
+  2.8.1 protection against swallowing integrators is unaffected.
 
-## [2.4.2] — 2026-08-01
+## [2.8.5]
 
-### Changed
-- **Views tab — base, inherited and current views are now distinguishable at a
-  glance.** Each row carries a role glyph (`◆` base / `↳` inherited) with a
-  matching colored left stripe (blue = base/primary, green = inherited/extension),
-  and the rendered view is marked with a solid `★ current` badge next to its name
-  instead of a small "rendered" tag. Colour is never the only cue — glyph and
-  badge text carry the same information. Legend added to the stats bar.
-
-## [2.4.1] — 2026-08-01
+Bug-fix release. No new permissions, no new requests, no schema changes.
 
 ### Fixed
-- **Fields tab — copy and cross-reference icons were swapped.** The clipboard
-  control showed a page-forward glyph (`⎘`) and the "jump to Views" control
-  showed the two-squares glyph (`⧉`) that reads as copy, so the copy icon looked
-  like it redirected. Copy is now `⧉`, cross-reference is now `↗`. Behaviour
-  (handlers) was already correct — only the glyphs changed.
-- **Views tab — inherited views could be missing.** The descendant query filtered
-  extension views by `['model', '=', model]`, but `ir.ui.view.model` is not a
-  required field and inheriting views routinely leave it blank (or set a mixin
-  model), so real inherited views were dropped. Descent is now purely by
-  `inherit_id`, which already guarantees tree membership. External IDs and the
-  rendered-view marker were already shown per row.
 
-### Changed
-- **Triggers tab — "not all server actions" shown.** `ir.actions.server` was
-  matched on `model_id.model` only and everything but `usage = ir_actions_server`
-  was dropped. The query now also matches `binding_model_id.model`, so
-  contextual / cog-menu ("More") actions bound to this model appear (badged
-  `contextual`); only `ir_cron` and `base_automation` backers are hidden, since
-  they have their own sections. Read-only guarantee unchanged — no new RPC
-  methods, still `search_read` / `fields_get` only.
+- **The Views tab listed fewer inherited views than Odoo does.** On
+  `product.product_template_kanban_view` Odoo's own *Inherited Views* tab shows
+  four children; X-Ray showed two. The traversal filtered the search with
+  `mode = 'extension'` — correct for composition (the reference is explicit:
+  "the current view's children **with mode extension** are looked up, and their
+  inheritance specs are applied"), but a child with `mode = 'primary'` was
+  dropped without a word, so it looked like rows were missing. Primary children
+  are now fetched and listed, marked **primary · not applied here** with a
+  dashed stripe: Odoo builds a *separate* view from them, opened by their own
+  action. They are deliberately not descended into — their own extensions apply
+  to them, not to what is on screen. "Why isn't my inherited view showing up?"
+  is now answered in the list instead of by its absence.
+- **Views hidden by the `inactive` filter were hidden silently.** The count line
+  reported only what survived the filter, so an inactive child was
+  indistinguishable from one that does not exist. The line now reads
+  `N views compose this kanban view · N primary (not applied) · N inactive
+  hidden`, and the no-results state says how many inactive views would match.
+- Inheritance targets (`xpath` / `position=`) are now shown for primary children
+  as well — they carry inheritance specs too, applied to the parent to build
+  their own arch.
 
-## [2.4.0] — 2026-07-26
+## [2.8.4]
 
-Correctness, performance and store-readiness pass. No new tabs.
-
-### Fixed
-- **Odoo 19 — Access tab could report a permissions problem that did not exist.**
-  `ir.model.access` and `ir.rule` were the only reads in the extension that
-  bypassed the `fields_get` version guard: the group links were hardcoded
-  (`group_id`, `groups`). v19 renamed the `res.groups` m2m links across the `ir.*`
-  family to the `_ids` convention. Both reads now resolve the field name per
-  server, exactly like the Views tab already did, and normalise it internally.
-- **Every read failure was rendered as "not readable for this user".** An
-  `Invalid field` from a version rename looked identical to an access denial and
-  sent people hunting ACLs that were fine. Failures now surface their real reason.
-- **RPC monitor double-counted every call after a re-injection.** The MAIN-world
-  interceptor had no idempotence guard, so pressing "Enable" twice wrapped
-  `window.fetch` twice — three real calls appeared as six and tripped the N+1
-  detector (threshold ≥5). Guarded, like the content script already was.
-- **Reported durations included X-Ray's own JSON parse.** Timing is now captured
-  at headers-received, so the monitor shows server time.
-- **The detected model flipped on background traffic.** Bare `read`/`write`/
-  `create`/`onchange` are needed for v14–16 detection but also fire constantly for
-  `ir.*`, `bus.*`, `mail.*`, `res.users`. Those weak signals no longer re-point the
-  panel; view methods, `web_read` and `web_save` (strong signals) still do — and
-  still work if you genuinely navigate to a technical model.
-- Caches keyed to one server (field schema, module authors, group names, resolved
-  field names) are dropped when the panel switches Odoo instance.
-- CSV download no longer revokes its object URL synchronously.
-
-### Added
-- **Widget column in the Fields tab.** Which JS widget renders each field, read
-  from the *combined* form arch — i.e. what the client actually renders after
-  every module has patched it, not what some base view declared. Exported to CSV
-  along with an `on_form` flag.
-- **`call_button` is intercepted.** Button-triggered server calls were completely
-  invisible in the RPC monitor; they now appear with a `BTN` badge.
-- **Read-only is enforced, not just documented.** The panel's RPC proxy previously
-  forwarded any `/web/*` POST. It now has a path allowlist and a read-method
-  allowlist; adding a write method is the only way to make X-Ray capable of
-  writing, which makes that a visible diff in review.
-
-### Changed
-- Pause now stops work **on the page**, not just in the panel.
-- Response bodies over 256 KB are timed and counted but not parsed. Cloning and
-  parsing a multi-MB POS `load_data` on the page you are profiling distorts the
-  thing being measured.
-- Module origin badges say `unknown` instead of guessing `custom` when
-  `ir.module.module` is unreadable — the static fallback list cannot cover
-  Enterprise, so it was mislabelling Enterprise modules as custom.
-- "YOUR ACCESS" is labelled *model ACL*. `has_access` is called on an empty
-  recordset, so record rules are not folded into those chips; the `ir.rule` list
-  below is the other half of the answer.
-- `manifest.description` was 263 characters. The Chrome Web Store limit is 132.
-
-## [2.3.1] — 2026-07-18
-
-### Changed
-- **Renamed to Odoo X-Ray** (display name, side panel + options UI, package slug;
-  `homepage_url` now points at `/odoo-xray` — rename the GitHub repo to match).
+Bug-fix release. No new permissions, no new requests, no schema changes.
 
 ### Fixed
-- Map/ERD now reflows when the side panel is widened: the entity columns grow to
-  fill the extra width (still scrolling horizontally when the panel is narrow),
-  instead of staying a fixed size with empty space.
 
-## [2.3.0] — 2026-07-18
+- **The panel did not follow a view switch inside the same action.** Open a
+  product kanban, click a card, and the Views tab kept showing the kanban's
+  inheritance chain while a form was on screen — with the Fields *Widget*
+  column reading widgets off that same stale arch. Nothing announced the
+  switch: the model is unchanged, and the webclient does not re-issue
+  `get_views` because it already holds every arch of the action, so no RPC
+  fires and `send()` in the content script deduped what little did. The
+  content script now watches the action manager for a controller swap
+  (`childList` on `.o_action_manager` only — the controller root is a direct
+  child on every version 14–19, so none of the subtree churn from rendering
+  records reaches the observer) and reports the new type, debounced, only when
+  it actually changes.
+  - Only the two view-type-keyed caches are dropped. Map, Access and Triggers
+    are model-level and are left alone, so a switch costs at most one
+    `get_views`.
+  - The first report after attach names the type already in use and is
+    therefore a no-op — the switch is compared against what the panel holds,
+    not merely against the previous report.
+  - While the panel is pinned to a model reached through the Map, page
+    navigation is ignored, as it already is for model changes.
+- `loadViews()` now coalesces: a switch landing mid-load no longer races the
+  request in flight, it queues one re-run so the tab settles on the type that
+  is really on screen. `ensureArchWidgets()` got the same treatment — an older
+  arch can no longer overwrite the state a newer call already claimed.
 
-### Added
-- **RPC monitor tab.** A live, ORM-aware view of the `call_kw` traffic the page
-  makes: `model.method`, duration (color-coded), record count and status, with
-  **N+1 detection** (methods fired ≥5× are flagged). Record/pause, clear and filter.
-  Fed by the existing MAIN-world interceptor → content script → panel; metadata
-  only, nothing persisted. Works on all versions 14–19.
+## [2.8.3]
 
-### Changed
-- **Map is now a true 2-column ER diagram.** The current model renders as an entity
-  "table" listing its relational columns; target models are entity boxes in a second
-  column; **SVG bezier connectors** link each FK column to its table, coloured by
-  cardinality and highlighted on hover. Scrolls horizontally in the narrow panel;
-  connectors recompute on resize/zoom. Target boxes stay clickable to hop.
-
-### Fixed
-- Map navigation selector (`.erd-target` → `.erd-tbox`) and a stray brace introduced
-  while refactoring `ensureTabLoaded`; RPC tab now has its own refresh path.
-
-## [2.2.1] — 2026-07-18
-
-### Changed
-- **Map is now an ER diagram.** The current model renders as an entity "table"
-  (title bar with DB table name + a PK row), and each relation is drawn as a
-  connected target-table box (`field → target` with a dashed connector, coloured by
-  cardinality). Target tables stay clickable to hop the panel.
-- **Triggers now show external IDs.** Every automation, server action, cron and SQL
-  constraint lists its `module.name` external ID + record id with a copy button, so
-  the record is easy to locate in code or the database.
-
-## [2.2.0] — 2026-07-18
-
-### Added
-- **Triggers tab — model side-effects in one place.** Consolidates what fires on
-  the current model: `base.automation` (automated actions), standalone
-  `ir.actions.server`, `ir.cron` (scheduled actions) and `ir.model.constraint`
-  (SQL constraints that reject writes). Answers "what happens when I create/write/
-  unlink this record, and what will bounce my write" without hunting five
-  Technical menus. Read-only; degrades per-source on access denial.
-- **Map tab — clickable relationship graph.** Current model at the top, its
-  M2O / O2M / M2M neighbours as chips. Click a linked model to re-point the panel
-  straight at it (no browser navigation); a "back" button walks the hop history.
-
-### Changed
-- New `safeSearchRead` helper: intersects wished fields with `fields_get` before
-  reading, so schema drift across 14→19 (e.g. `base.automation`'s action link)
-  never throws "Invalid field" — same defence that would have pre-empted the v19
-  `groups_id` bug. `loadFields` refactored to share `ensureFields` with the Map.
-
-### Notes
-- `base.automation` / `ir.cron` link names differ across versions; the reads are
-  guarded and degrade rather than guess. `@api.constrains` and `onchange` Python
-  methods are intentionally out of scope (not introspectable via RPC).
-
-## [2.1.0] — 2026-07-18
-
-### Changed
-- **Reskin: flat, boxed, classical, minimal.** Sharp corners (radius 0), a single
-  framed window, spreadsheet-style gridlines on the Fields table, boxed segmented
-  tabs, a restrained one-accent palette (relation-type hues kept for scanning).
-- Light by default; a matching flat-dark theme auto-applies on dark-mode OS via
-  `prefers-color-scheme`. Palette lives entirely in `:root` tokens — swap those to
-  retheme.
-- Options page reskinned to match.
-
-## [2.0.1] — 2026-07-18
+Bug-fix release. No new permissions, no new requests, no schema changes.
 
 ### Fixed
-- **Hosted Odoo (\*.odoo.com, runbot, saas) wrongly reported "This origin does not
-  answer like an Odoo server, or you are logged out."** The panel's RPC/session
-  requests ran on the `chrome-extension://` origin, i.e. cross-origin + a
-  third-party-cookie context that hosted Odoo rejects (CORP, 3p-cookie blocking,
-  CORS). localhost tolerated it; hosted instances did not. All RPCs are now proxied
-  through the content script, which runs **same-origin on the Odoo page** — no CORS,
-  first-party session cookie, identical behaviour everywhere.
-- **Odoo 19: `Invalid field 'groups_id' on 'ir.ui.view'`.** v19 renamed
-  `ir.ui.view.groups_id` → `group_ids`. The Views tab now resolves the field name per
-  server via `fields_get` (14–18 → `groups_id`, 19 → `group_ids`) and normalises it.
 
-### Changed
-- `content_script.js` is guarded against double-injection and gained an `ODOO_RPC`
-  proxy (same-origin `/web/*` POST only).
+- **Odoo Enterprise modules were badged "custom".** The author classifier ended
+  in a bare `return 'custom'`, so any module whose author string was not
+  literally "Odoo S.A." was declared third-party — including the many Enterprise
+  addons (`sale_subscription` among them) that ship without an `author` key at
+  all. Absence of evidence is not evidence of custom. The chain now reads:
+  OCA → `Odoo S.A.` as a whole comma-separated token (so
+  `"Odoo S.A., Someone"` is core, while `"Odoo Partner Ltd"` stays custom) →
+  a named third party (which always beats a licence, since App Store authors
+  may publish `OEEL-1`/`OPL-1` modules) → with no author at all, an odoo.com
+  website or the `OEEL-1` licence → otherwise **`unknown`**, never `custom`.
+- **Modules missing from `ir.module.module` were badged "custom" too.** The map
+  was built from `state = 'installed'` only, so a module sitting in
+  `to upgrade` / `to install` mid-deploy fell out of it and hit the same
+  `|| 'custom'` default. The map now covers every row, and a miss is `unknown`.
+- Origin badges (Fields and Trace) now show the evidence in their tooltip —
+  `module — kind · author: … · licence: …` — so a wrong verdict can be
+  diagnosed without opening Settings › Apps.
+- **"Could not resolve a kanban view for this model."** Two causes, both fixed:
+  - The view type came from the page DOM even when the panel was **pinned** to a
+    model reached through the Map. The kanban on screen then belonged to a
+    different model, and asking for a kanban on the pinned one resolved nothing.
+    While pinned, the panel inspects the form view, which every model has.
+  - The resolver threw away the server's reason and always blamed `ir.ui.view`
+    access. `get_views` refuses for unrelated reasons — it raises *No default
+    view of type 'kanban' for model X* when the model has no kanban (unlike
+    form/list/search, kanban has no default generator), and returns `id = False`
+    when Odoo generated the arch instead of reading a view record. The real
+    message is now kept, `ir.ui.view` is queried directly as a last resort with
+    Odoo's own matching rule (`model`, `type`, `mode = primary`, lowest
+    priority), and if the type genuinely has no view the tab falls back to the
+    form view with a note rather than showing an error.
 
-## [2.0.0] — 2026-07-14
+### Known limitation
 
-### Changed — BREAKING (permissions)
-- The extension now installs with **zero site access**. Host access is requested per Odoo
-  instance from the side panel, and content scripts are registered dynamically for that
-  host only (`chrome.scripting.registerContentScripts`).
-- `host_permissions` and static `content_scripts` removed from the manifest.
+- The RPC interceptor still captures a view id only for **form** views, so for
+  other types the panel resolves the model's *default* view of that type. An
+  action that pins a specific `view_id` may therefore mark a different view as
+  ★ current.
+
+## [2.8.2]
+
+Bug-fix release. No new permissions, no new requests, no schema changes.
+
+### Fixed
+
+- **The Trace filters did not compose.** The three toggles (`issues only`,
+  `core`, `custom patches`) were evaluated with early returns, so only one of
+  them ever decided a row. `custom patches` hard-coded `kind !== 'core'` and
+  then returned, which made `core` a no-op beside it: ticking `core` added
+  nothing to the list and unticking it removed nothing — the framework's own
+  patches were unreachable in every combination. `issues only` returned before
+  the core fold for the same reason. The filters are now one predicate:
+  `issues` and `patches` narrow the set (and AND together, as before), then
+  `core` applies **inside** what they left. `patches` therefore means "modules
+  that apply `patch()`", with framework patches folded away until `core` is
+  ticked — so the checkbox is relabelled `patches`.
+- The "+N core framework modules hidden — show" line was suppressed whenever a
+  restrictive filter was on, i.e. exactly when the hidden rows were the ones
+  the user was looking for. It now appears whenever core rows were folded.
+
+### Unchanged
+
+- Failures are still never folded away, whatever `core` says, and neither is the
+  addon that owns the model being inspected (on Enterprise that addon is often
+  core itself).
+
+## [2.8.1] — 2026-08-08
+
+Bug-fix release. No new permissions, no new requests, no schema changes.
+
+### Fixed
+
+- **Many2many table and column names were wrong about half the time.** When
+  `ir.model.fields` is unreadable (any user without Settings › Technical) the
+  Fields tab falls back to Odoo's naming convention. Odoo builds the implicit
+  relation table from the **alphabetically sorted** table pair —
+  `'%s_%s_rel' % tuple(sorted([model._table, comodel._table]))` — but X-Ray
+  concatenated in declaration order. `sale.order.line.tax_id` was reported as
+  `sale_order_line_account_tax_rel` instead of `account_tax_sale_order_line_rel`.
+  The guess is now sorted, the implicit `column1`/`column2` are shown too, and a
+  self-referential m2m (which cannot use an implicit name at all) prints nothing
+  rather than a table that does not exist.
+- **The Widget column assumed a form view.** The Views tab had been view-type
+  aware since 2.6, but the widget lookup still asked for the `form` arch. On a
+  list, kanban or pivot every row read "not on form". It now reads the arch of
+  the view actually on screen and labels itself accordingly.
+- **Errors were written into the wrong pane.** "This origin does not answer like
+  an Odoo server" always went to the Fields pane. On Access, Views, Triggers,
+  Map or Trace the user saw a blank tab with no explanation. Each pane now
+  renders its own empty state.
+- **The Map lost your place.** Clicking through the ER diagram re-pointed the
+  panel, until the next strong RPC from the page (a chatter load, a form reload,
+  an autosave) threw it back to the page's own model and wiped the back-history.
+  Map navigation now **pins** the panel; the pin is shown in the header and
+  released by going back to the root model or clicking it.
+- **Two Odoo tabs fought over the panel.** The detected model lived in a single
+  global session key, so with prod and staging open at once the panel followed
+  whichever tab last fired an RPC — mixing two servers' schemas. Model state is
+  now stored per tab, and the panel ignores updates from tabs it was not opened
+  from.
+- **Module origin badges called integrators "core".** The author heuristic ended
+  in a bare `author.includes('odoo')`, so "Odoo Partner Ltd", "ACME — Odoo
+  integrator" and similar all classified as core — hiding the exact module you
+  opened X-Ray to find. The core match is now anchored to the whole author
+  string (`Odoo`, `Odoo S.A.`, `Odoo SA`), OCA is checked first, and `website`
+  is only consulted when there is no author at all.
+- **Search highlighting mangled HTML entities.** Searching `amp`, `quot` or `lt`
+  matched inside an escaped entity and rendered as `&amp;` with a `<mark>` in
+  the middle of it.
+- Cached "Technical access unavailable" warnings persisted across a switch to a
+  different server; they are cleared with the rest of the per-server caches.
+- CSV export now records the view type it read widgets from, and flags whether
+  m2m storage names were read from `ir.model.fields` or derived from the
+  convention (`m2m_names_source`).
 
 ### Added
-- Options page to list, add and revoke enabled Odoo hosts.
-- Permission gate screen in the side panel ("Enable on this site").
 
-## [1.2.0] — 2026-07-14
+- `CHANGELOG.md` (this file) and `CONTRIBUTING.md`, which the README already
+  linked to.
 
-### Added
-- **Views tab** — every `ir.ui.view` composing the current form in real resolution order
-  (`priority, id`), with owning module, external ID, primary/extension, group restrictions,
-  `active=False`, and the XPath targets each view patches. Filter by field name.
-- **Access tab** — `ir.model.access` and `ir.rule` for the model, flagged by whether they
-  apply to the current user, plus effective CRUD (`has_access` / `check_access_rights`).
-- Odoo server version badge in the header.
-- A−/A+ text size control, persisted.
-- Origin badges now distinguish **core / OCA / custom** using `ir.module.module` authors.
+## [2.8.0]
 
-### Fixed (security)
-- URL matching in the RPC interceptor was a substring test (`url.includes('/web/dataset/call_kw')`),
-  which also matched unrelated cross-origin URLs. Now requires same-origin + exact path prefix.
-- The `CustomEvent` bridge from the MAIN world is page-spoofable; model names and view ids are
-  now validated at every layer, and the origin is taken from `sender.origin` (Chrome-set) rather
-  than from the message body.
-- Added an origin gate: the panel verifies the host answers like an Odoo server before issuing
-  any further RPC.
+- Trace tab: JS patch detection via `@web/core/utils/patch` in loader deps,
+  addon grouping, npm-scope handling for `@odoo/*`.
 
-### Changed
-- Bigger type scale, zebra rows, one fewer column (DB table folded under the comodel).
+## [2.7.0]
 
-## [1.0.1] — 2026-07-12
-- Initial release: relational field inspector (M2O / O2M / M2M) with comodel, DB table,
-  inverse field and module origin.
+- Trace tab: read the client module loader (`window.odoo.loader` on v17+,
+  `odoo.__DEBUG__` on v14–16) — load order, failed and stuck modules.
+
+## [2.6.0]
+
+- Views tab follows the rendered view type (form / list / kanban / …) instead of
+  always resolving a form.
+- Triggers tab: contextual (cog-menu) server actions via `binding_model_id`.
+
+## [2.4.0]
+
+- Read-only enforced in code: path and ORM-method allowlists in the RPC proxy.
+- RPC monitor: idempotent injection, duration measured at headers-received,
+  large bodies no longer parsed, `call_button` captured, pause honoured on the
+  page instead of only in the panel.
+
+## [2.0.0]
+
+- No host access at install time. Hosts are granted one at a time at runtime and
+  content scripts are registered to match.
+
+## [1.2.0]
+
+- Origin taken from `sender.origin` rather than the message body; strict
+  same-origin + exact-path matching for intercepted URLs; origin gate via
+  `get_session_info` before any other request.
