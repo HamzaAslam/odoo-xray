@@ -96,7 +96,8 @@ const elTraceRefresh = $('trace-refresh');
 const elTraceSearch  = $('trace-search');
 const elTraceIssues  = $('trace-issues-only');
 const elTraceShowCore = $('trace-show-core');
-const elTracePatches = $('trace-patches-only');   // custom (non-core) patch() modules only
+const elTracePatches = $('trace-patches-only');   // all patch() modules (core foldable)
+const elTraceCustomPatches = $('trace-custom-patches');   // patches from non-core modules only
 const elTraceStats   = $('trace-stats');
 const elTraceCount   = $('trace-count');
 const elTraceWrap    = $('trace-wrap');
@@ -215,9 +216,31 @@ function setLoading(on, msg = 'Loading…') {
  * the "This origin does not answer like an Odoo server" bug. localhost happened
  * to tolerate it; hosted instances do not.
  */
-async function injectRelay(tabId) {
-  // world defaults to ISOLATED — matches the registered content script.
-  await chrome.scripting.executeScript({ target: { tabId }, files: ['content_script.js'] });
+/**
+ * (Re)inject BOTH page scripts into a tab — the MAIN-world RPC interceptor and
+ * the ISOLATED-world relay. Idempotent on the page (rpc_interceptor guards on
+ * window.__odooXrayRpcPatched, content_script on window.__odooInspectorRelay),
+ * so calling it repeatedly is safe and cheap.
+ *
+ * ⚠️ Why BOTH, not just the relay: on Odoo 17+ the MAIN-world interceptor is the
+ * ONLY source of model detection, the RPC monitor and view-switch signals. A tab
+ * already open when the host was granted from the OPTIONS page (that path only
+ * registers scripts for FUTURE loads, unlike enableSite), or when the extension
+ * was reloaded/updated (the injected relay's chrome.* is then invalidated), keeps
+ * a missing or stale interceptor — so the panel showed stale results until a full
+ * page reload. Re-injecting both here lets such a tab self-heal without that
+ * manual refresh. Each injection is isolated so one failing (MAIN already patched,
+ * or the tab briefly unreachable) never blocks the other.
+ */
+async function injectScripts(tabId) {
+  if (!tabId) return;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['rpc_interceptor.js'], world: 'MAIN' });
+  } catch { /* already patched, or host not scriptable — the relay below still helps */ }
+  try {
+    // world defaults to ISOLATED — matches the registered content script.
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['content_script.js'] });
+  } catch { /* already present, or the page is not reachable */ }
 }
 
 /** POST a JSON-RPC envelope to `path` on the Odoo page, via the content script.
@@ -232,9 +255,9 @@ async function pageRpc(path, body) {
     resp = await chrome.tabs.sendMessage(tabId, message);
   } catch {
     // No receiver yet (page loaded before the host was granted, or SPA nav).
-    // Inject the relay once, then retry.
+    // Inject the page scripts once, then retry.
     try {
-      await injectRelay(tabId);
+      await injectScripts(tabId);
       resp = await chrome.tabs.sendMessage(tabId, message);
     } catch {
       throw new Error('Could not reach the Odoo page — reload the tab and try again.');
@@ -328,7 +351,21 @@ async function safeSearchRead(model, domain, wish, kw = {}) {
 async function trySearchRead(model, domain, wish, kw = {}) {
   try {
     const rows = await safeSearchRead(model, domain, wish, kw);
-    if (rows === null) return { rows: null, err: `${model} is not readable for this user` };
+    if (rows === null) {
+      // safeSearchRead returns null only when fields_get on the model failed — and
+      // existingFields() swallows that error for its cache, so the reason was lost
+      // and EVERY failure read "not readable for this user". Re-probe once to
+      // recover WHY: an HTTP 404/403 (a reverse proxy or WAF blocking the
+      // ir.model.access / ir.rule endpoints on a hardened/SaaS deployment) is NOT
+      // a permissions problem, and calling it one sent admins hunting ACLs that
+      // were fine — exactly the failure mode this function exists to prevent.
+      try {
+        await callKw(model, 'fields_get', [['id']], { attributes: ['type'] });
+        return { rows: null, err: `${model} is not readable for this user` };
+      } catch (e2) {
+        return { rows: null, err: `${model}: ${e2?.message || String(e2)}` };
+      }
+    }
     return { rows, err: null };
   } catch (e) {
     return { rows: null, err: e?.message || String(e) };
@@ -399,10 +436,10 @@ async function ensureOdoo() {
  *
  * Order matters:
  *   1. OCA first — its modules routinely co-credit Odoo S.A. for the port.
- *   2. Odoo S.A. as a WHOLE comma-separated token. 2.8.1 anchored the match to
- *      the entire string to stop `includes('odoo')` swallowing "Odoo Partner
- *      Ltd"; splitting on commas keeps that protection while accepting the
- *      common "Odoo S.A., Someone Else" co-credit.
+ *   2. Odoo S.A. as a WHOLE comma/slash-separated token. 2.8.1 anchored the match
+ *      to the entire string to stop `includes('odoo')` swallowing "Odoo Partner
+ *      Ltd"; splitting on commas and slashes keeps that protection while accepting
+ *      the common "Odoo S.A., Someone Else" and "Camptocamp / Odoo" co-credits.
  *   3. A named third party wins over any licence signal — Odoo explicitly tells
  *      App Store authors they may publish OEEL-1/OPL-1 extensions, so a licence
  *      must never override a real author.
@@ -429,8 +466,14 @@ const ODOO_ENTERPRISE_LICENSES = new Set(['OEEL-1']);
 const ODOO_ANCHOR_MODULES = ['base', 'web', 'mail'];
 let odooAuthorTokens = new Set();
 
+// Co-authors are separated by a comma OR a slash in real manifests —
+// "Odoo S.A., Someone" and "Camptocamp / Odoo" (sale_subscription on Enterprise)
+// are both co-credits. Splitting on both surfaces the Odoo token so an
+// Odoo-co-authored Enterprise module is not mislabelled 'custom'. Each sub-token
+// is still exact-matched below, so an integrator like "Odoo Partner Ltd" (no
+// separator) stays one token and stays custom — the 2.8.1 protection is intact.
 const authorTokens = (author) => String(author || '').toLowerCase()
-  .split(',').map((t) => t.trim()).filter(Boolean);
+  .split(/[,/]/).map((t) => t.trim()).filter(Boolean);
 
 function classifyModuleAuthor(author, website, license) {
   const a = String(author || '').toLowerCase().trim();
@@ -1377,7 +1420,14 @@ async function loadAccess() {
     renderAccess();
   } catch (err) {
     accessData = null;
-    elAccessMsg.innerHTML = `⚠️ ${escHtml(err.message)}<br /><small>Needs Settings › Technical access.</small>`;
+    const m = err.message || String(err);
+    // A 404/403/HTTP failure is the server (or a proxy/WAF) refusing the endpoint,
+    // not a permissions problem — don't tell an admin to go grant themselves access.
+    const httpBlocked = /\b(404|403|50\d|http|not found)\b/i.test(m);
+    const hint = httpBlocked
+      ? 'The server returned an HTTP error for these endpoints — a reverse proxy or WAF in front of Odoo may be blocking ir.model.access / ir.rule. This is not a permissions problem.'
+      : 'Needs Settings › Technical access.';
+    elAccessMsg.innerHTML = `⚠️ ${escHtml(m)}<br /><small>${escHtml(hint)}</small>`;
     elAccessEmpty.classList.remove('hidden');
   } finally {
     setLoading(false);
@@ -1847,8 +1897,14 @@ function renderTriggers() {
 // Live, ORM-aware view of the call_kw traffic the page makes: model.method,
 // duration, record count, status — with N+1 detection. Fed by rpc_interceptor
 // (MAIN world) → content_script → here. Metadata only; nothing is persisted.
-function ingestRpc(msg) {
+function ingestRpc(msg, sender) {
   if (!rpcRecording) return;
+  // Same-tab only. A second window on the SAME origin (two prod tabs) would
+  // otherwise bleed its calls — and its N+1 counts — into this panel's monitor.
+  // ODOO_MODEL_UPDATED already guards this way; the RPC feed did not. tabId comes
+  // from Chrome (sender.tab), not the page, so it cannot be spoofed.
+  const tabId = sender?.tab?.id;
+  if (tabCtx.tabId != null && tabId != null && tabId !== tabCtx.tabId) return;
   if (msg.origin !== ctx.origin) return;
   if (typeof msg.method !== 'string' || !MODEL_RE.test(msg.model || '')) return;
   rpcLog.push({
@@ -2090,6 +2146,7 @@ function renderTrace() {
   const issuesOnly = !!(elTraceIssues && elTraceIssues.checked);
   const showCore   = !!(elTraceShowCore && elTraceShowCore.checked);
   const patchesOnly = !!(elTracePatches && elTracePatches.checked);
+  const customPatchesOnly = !!(elTraceCustomPatches && elTraceCustomPatches.checked);
   const s = traceData.stats || {};
   const curAddon = modelAddon(ctx.model);
 
@@ -2136,6 +2193,13 @@ function renderTrace() {
     if (!matchesQ(m)) return false;
     if (issuesOnly && !m.issue) return false;      // AND: issues + patches → patches that broke
     if (patchesOnly && !m.isPatch) return false;
+    // "custom patches" — patches owned by a non-core (custom / OCA / unknown)
+    // module: your own overrides of Odoo core JS. A one-click narrowing that ANDs
+    // with the rest and holds regardless of the core/patches toggles. Non-core
+    // rows never reach coreFolded (that needs kind==='core'), so nothing here is
+    // silently folded and the "core hidden" line below stays 0, as it should for
+    // a custom-only view.
+    if (customPatchesOnly && !(m.isPatch && m.kind !== 'core')) return false;
     if (coreFolded(m)) { coreHidden++; return false; }
     return true;
   });
@@ -2220,7 +2284,9 @@ function renderTrace() {
     const none = document.createElement('div');
     none.className = 'tcore-line';
     none.style.cursor = 'default';
-    none.textContent = issuesOnly && patchesOnly ? 'No patch module failed or got stuck.'
+    none.textContent = customPatchesOnly
+        ? 'No custom-module patches on this page — nothing outside Odoo core applies patch() here.'
+      : issuesOnly && patchesOnly ? 'No patch module failed or got stuck.'
       : issuesOnly ? 'No failed or stuck modules.'
       : patchesOnly ? (showCore
           ? 'No module applies patch() here.'
@@ -2449,12 +2515,19 @@ async function route() {
   // 1. a model was detected on a granted host → normal operation
   if (odoo_current?.model && await hasPerm(odoo_current.origin)) {
     setGate(false);
+    // Self-heal a tab whose interceptor is missing/stale (opened before the grant,
+    // or after an extension reload). Fire-and-forget: pageRpc's retry backstops it.
+    injectScripts(odoo_current.tabId || tabCtx.tabId);
     return onModel(odoo_current.model, odoo_current.origin, odoo_current.viewId, odoo_current.tabId);
   }
 
   // 2. we know which tab the user clicked on
   if (tabCtx.origin) {
     if (await hasPerm(tabCtx.origin)) {
+      // Host is granted but nothing has been detected — often the tab predates the
+      // grant and never got the interceptor. Wake it up so the next interaction is
+      // caught without a reload.
+      injectScripts(tabCtx.tabId);
       return showGate({
         title: 'Waiting for Odoo',
         msg: 'This host is enabled, but no Odoo request has been seen yet. Open a record — or reload the page.',
@@ -2496,18 +2569,11 @@ async function enableSite() {
   }
   if (!granted) return;
 
-  // Register for future page loads happens in background.js (permissions.onAdded).
-  // Inject into the page that is open right now so the user doesn't have to reload.
-  if (tabCtx.tabId) {
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId: tabCtx.tabId }, files: ['rpc_interceptor.js'], world: 'MAIN',
-      });
-      await chrome.scripting.executeScript({
-        target: { tabId: tabCtx.tabId }, files: ['content_script.js'],
-      });
-    } catch { /* page may need a reload — the button below covers it */ }
-  }
+  // Registration for future page loads happens in background.js
+  // (permissions.onAdded). Inject into the page open right now, both worlds, so
+  // the user doesn't have to reload. Page may still need a reload if it is not
+  // scriptable yet — the button below covers it.
+  if (tabCtx.tabId) await injectScripts(tabCtx.tabId);
 
   showGate({
     title: 'Enabled',
@@ -2546,6 +2612,7 @@ elTraceSearch.addEventListener('input', () => { if (traceData) renderTrace(); })
 elTraceIssues.addEventListener('change', () => { if (traceData) renderTrace(); });
 elTraceShowCore.addEventListener('change', () => { if (traceData) renderTrace(); });
 elTracePatches.addEventListener('change', () => { if (traceData) renderTrace(); });
+elTraceCustomPatches.addEventListener('change', () => { if (traceData) renderTrace(); });
 
 elMapWrap.addEventListener('mouseover', (e) => {
   const box = e.target.closest('.erd-tbox');
@@ -2606,7 +2673,7 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
     setPinned(false);                       // new tab → follow it
     route();
   } else if (msg.type === 'ODOO_RPC_CALL') {
-    ingestRpc(msg);
+    ingestRpc(msg, sender);
   }
 });
 

@@ -45,10 +45,22 @@
   //   v17+   → get_views / web_read / web_save
   const VIEW_METHODS = new Set(['get_views', 'load_views', 'get_view', 'fields_view_get']);
   const STRONG = new Set([...VIEW_METHODS, 'web_read', 'web_save']);
-  // WEAK: real signals on older versions, but also fired constantly in the
-  // background. search_read / name_search stay excluded entirely — m2o dropdowns
-  // fire them nonstop and would flip the detected model on every keystroke.
-  const WEAK = new Set(['read', 'write', 'create', 'onchange']);
+  // WEAK: real signals for the current screen that ALSO fire in the background, so
+  // they announce only for non-NOISE models (see shouldAnnounce + NOISE_MODEL).
+  //   read / write / create / onchange — needed on older versions.
+  //   web_search_read — the list/kanban record fetch. When an action's views are
+  //     already cached the webclient does NOT re-issue get_views on navigation, so
+  //     for a kanban/list this is the ONLY signal that the model changed (a form
+  //     navigation still fires web_read, which is STRONG). Without it the panel
+  //     stuck on the previous screen's model — e.g. ir.ui.view opened via the
+  //     debug "View" button, then never updating when you returned to a product
+  //     kanban.
+  //   web_read_group / read_group — the same, for grouped kanban/list and
+  //     pivot/graph, which load via grouping instead of web_search_read.
+  // Plain search_read / name_search stay excluded: m2o dropdowns fire them on
+  // every keystroke and would flip the detected model constantly.
+  const WEAK = new Set(['read', 'write', 'create', 'onchange',
+    'web_search_read', 'web_read_group', 'read_group']);
 
   // Background chatter. Applied to WEAK signals only: a get_views on ir.ui.view
   // means the user navigated to Technical › Views and wants to inspect it; a bare

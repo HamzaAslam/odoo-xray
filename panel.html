@@ -204,6 +204,7 @@
         <label class="trace-toggle"><input type="checkbox" id="trace-issues-only" /> issues only</label>
         <label class="trace-toggle" title="Odoo/Enterprise framework JS. Off by default so your addons and any that failed stay in view. Combines with the other two filters."><input type="checkbox" id="trace-show-core" /> core</label>
         <label class="trace-toggle" title="Only modules that apply patch(). Framework patches stay folded away unless “core” is ticked too."><input type="checkbox" id="trace-patches-only" /> patches</label>
+        <label class="trace-toggle" title="Only patches from non-core (custom / OCA) modules — your code's overrides of Odoo core JS. One click; narrows regardless of the core/patches toggles."><input type="checkbox" id="trace-custom-patches" /> custom patches</label>
       </div>
       <div id="trace-stats" class="stats-bar hidden">
         <span id="trace-count"></span>

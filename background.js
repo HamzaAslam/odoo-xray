@@ -43,6 +43,37 @@ async function grantedOrigins() {
   return origins.filter((o) => /^https?:\/\//.test(o));
 }
 
+/**
+ * Refresh the page scripts in tabs ALREADY open on a granted origin.
+ *
+ * registerContentScripts() only affects FUTURE navigations, so on an extension
+ * reload/update every open Odoo tab keeps its previously-injected ISOLATED relay
+ * — whose chrome.* is now invalidated. The MAIN interceptor keeps firing, but the
+ * dead relay drops every model announcement, so the panel silently freezes on the
+ * last model it saw (e.g. ir.ui.view from the Technical › Views screen) until the
+ * page is hard-reloaded. Re-injecting here — both worlds, idempotent on the page
+ * via the __odooXrayRpcPatched / __odooInspectorRelay guards — reconnects them so
+ * continued navigation is tracked without that manual reload.
+ *
+ * Note: the model itself only re-announces on the next RPC the page makes (a
+ * click, a view switch); an idle already-loaded page keeps the panel's last model
+ * until then. That is inherent — on Odoo 17+ the model is not in the DOM or URL,
+ * so it can only be learned from a captured request.
+ */
+async function injectIntoOpenTabs(origins) {
+  let tabs = [];
+  try { tabs = await chrome.tabs.query({ url: origins }); } catch { return; }  // host perm covers these tabs
+  for (const tab of tabs) {
+    if (!tab.id) continue;
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['rpc_interceptor.js'], world: 'MAIN' });
+    } catch { /* not scriptable, or already patched */ }
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content_script.js'] });
+    } catch { /* not scriptable, or already present */ }
+  }
+}
+
 /** Registered content scripts always mirror exactly the granted origins. */
 async function syncContentScripts() {
   try {
@@ -51,7 +82,10 @@ async function syncContentScripts() {
       await chrome.scripting.unregisterContentScripts({ ids: existing.map((s) => s.id) });
     }
     const origins = await grantedOrigins();
-    if (origins.length) await chrome.scripting.registerContentScripts(SCRIPT_DEFS(origins));
+    if (origins.length) {
+      await chrome.scripting.registerContentScripts(SCRIPT_DEFS(origins));
+      await injectIntoOpenTabs(origins);   // reconnect tabs open since before this (re)load
+    }
   } catch (err) {
     console.warn('[Odoo X-Ray] content script sync failed:', err);
   }
